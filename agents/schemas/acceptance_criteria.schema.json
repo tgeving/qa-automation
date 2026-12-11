@@ -1,0 +1,27 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "DevAgentAcceptanceCriteria",
+  "type": "object",
+  "required": ["repo", "pr_number", "summary", "acceptance_criteria"],
+  "properties": {
+    "repo": { "type": "string", "enum": ["jobtracker-backend", "jobtracker-frontend"] },
+    "pr_number": { "type": "integer" },
+    "summary": { "type": "string" },
+    "acceptance_criteria": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "layer", "title", "given", "when", "then", "risk_level"],
+        "properties": {
+          "id": { "type": "string" },
+          "layer": { "type": "string", "enum": ["api", "db", "ui", "e2e"] },
+          "title": { "type": "string" },
+          "given": { "type": "string" },
+          "when": { "type": "string" },
+          "then": { "type": "string" },
+          "risk_level": { "type": "string", "enum": ["high", "medium", "low"] }
+        }
+      }
+    }
+  }
+}
