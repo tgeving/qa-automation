@@ -2,9 +2,26 @@
   "name": "jobtracker-qa-automation",
   "private": true,
   "devDependencies": {
-    "@playwright/test": "^1.49.0"
+    "@playwright/test": "^1.66.0",
+    "@types/node": "^26.6.12"
   },
   "scripts": {
     "test:e2e": "playwright test"
-  }
+  },
+  "version": "1.0.0",
+  "description": "An AI-driven, stateful multi-agent QA orchestration and test automation repository built for the **JobFinder Application Tracker** (`tgeving/jobTracker` — FastAPI + PostgreSQL backend & React + Vite + TypeScript UI).",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tgeving/jobtracker-qa-automation.git"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/tgeving/jobtracker-qa-automation/issues"
+  },
+  "homepage": "https://github.com/tgeving/jobtracker-qa-automation#readme"
 }
