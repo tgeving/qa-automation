@@ -1,0 +1,18 @@
+name: QA Automation Suite
+
+on:
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  scaffold-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Agent & Test Conventions
+        run: |
+          test -f agents/CONVENTIONS.md
+          test -d tests/api
+          test -d tests/e2e
+          echo "QA Automation scaffold verified!"
