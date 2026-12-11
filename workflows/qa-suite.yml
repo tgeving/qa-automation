@@ -18,8 +18,8 @@ jobs:
         with:
           python-version: '3.11'
       - name: Verify Conventions & Agent Scripts
-        run: |
+      run: |
           test -f agents/CONVENTIONS.md
           python -m json.tool agents/schemas/acceptance_criteria.schema.json > /dev/null
-          python -m py_compile agents/be_dev_agent.py agents/fe_dev_agent.py agents/master_dev.py
-          echo "Master, BE and FEDev Agents & AC Schema verified!"
+          python -m py_compile agents/be_dev_agent.py agents/fe_dev_agent.py agents/master_dev_agent.py agents/qa_agent.py agents/subagents/be_test_subagent.py agents/subagents/fe_test_subagent.py agents/subagents/manual_test_subagent.py
+          echo "All Dev and QA Agents verified!"
