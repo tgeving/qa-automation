@@ -24,9 +24,10 @@ jobs:
       - name: Verify Conventions & Compile All Agents
         run: |
           test -f agents/CONVENTIONS.md
+          test -f agents/templates/prd_template.md
           python -m json.tool agents/schemas/acceptance_criteria.schema.json > /dev/null
-          python -m py_compile agents/be_dev_agent.py agents/fe_dev_agent.py agents/master_dev_agent.py agents/qa_agent.py agents/qa_master.py agents/subagents/be_test_subagent.py agents/subagents/fe_test_subagent.py agents/subagents/manual_test_subagent.py
-          echo "All 8 agent modules and schemas compiled cleanly!"
+          python -m py_compile agents/prd_agent.py agents/be_dev_agent.py agents/fe_dev_agent.py agents/master_dev_agent.py agents/qa_agent.py agents/qa_master.py agents/subagents/be_test_subagent.py agents/subagents/fe_test_subagent.py agents/subagents/manual_test_subagent.py
+          echo "All 9 agent modules, PRD template and schemas compiled cleanly!"
 
       - name: Upload QA Orchestration Artifacts
         if: always()
