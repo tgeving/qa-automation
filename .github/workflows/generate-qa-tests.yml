@@ -1,0 +1,60 @@
+name: Generate Automated API & E2E Tests
+
+on:
+  repository_dispatch:
+    types: [source-pr-merged]
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: 'Source repo (tgeving/jobtracker-backend or tgeving/jobtracker-frontend)'
+        required: true
+        default: 'tgeving/jobtracker-backend'
+      pr_number:
+        description: 'PR number to generate tests for'
+        required: true
+
+jobs:
+  generate-tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout jobtracker-qa-automation
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.QA_AUTOMATION_PAT }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Configure Git identity for QA Agent
+        run: |
+          git config user.name "jobtracker-qa-agent"
+          git config user.email "qa-agent@users.noreply.github.com"
+
+      - name: Run QA Master Orchestrator & Open Human Review PR
+        env:
+          GITHUB_TOKEN: ${{ secrets.QA_AUTOMATION_PAT }}
+          SOURCE_REPO: ${{ github.event.client_payload.source_repo || inputs.source_repo }}
+          PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
+        run: |
+          python agents/qa_master.py \
+            --repo "$SOURCE_REPO" \
+            --pr "$PR_NUMBER" \
+            --open-pr
+
+      - name: Upload QA Orchestration Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-master-artifacts-${{ github.run_id }}
+          path: artifacts/
