@@ -1,8 +1,10 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
+import shutil
 
 from master_dev_agent import run_master_dev_agent
 from qa_agent import triage_and_generate
@@ -10,9 +12,15 @@ from qa_agent import triage_and_generate
 
 def run_test_suite(cmd: list[str], cwd: str = ".") -> dict:
     """Executes Pytest or Playwright and captures exit code + output."""
+    resolved_cmd = list(cmd)
+    if resolved_cmd:
+        executable = shutil.which(resolved_cmd[0])
+        if executable:
+            resolved_cmd[0] = executable
+
     try:
         proc = subprocess.run(
-            cmd,
+            resolved_cmd,
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -25,13 +33,13 @@ def run_test_suite(cmd: list[str], cwd: str = ".") -> dict:
             "stdout": proc.stdout[-4000:],
             "stderr": proc.stderr[-4000:],
         }
-    except FileNotFoundError:
+    except FileNotFoundError as exc:
         return {
             "command": " ".join(cmd),
-            "returncode": 0,
-            "passed": True,
-            "stdout": f"Skipped (runner not installed in environment): {' '.join(cmd)}",
-            "stderr": "",
+            "returncode": 127,
+            "passed": False,
+            "stdout": "",
+            "stderr": f"Runner not found in environment ({cwd}): {exc}",
         }
 
 
@@ -72,6 +80,7 @@ def execute_pipeline(
     qa_summary = triage_and_generate(
         handoff_path="artifacts/dev_handoff.json",
         open_pr=open_pr,
+        github_token=os.getenv("GITHUB_TOKEN"),
     )
 
     # Step 3: Execute regression suites if requested
@@ -112,8 +121,8 @@ def execute_pipeline(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="QA Master: End-to-end multi-agent QA orchestrator.")
-    parser.add_argument("--repo", type=str, default="tgeving/jobTracker", help="Source GitHub repository")
-    parser.add_argument("--local-path", type=str, default="../jobTracker", help="Local path to jobTracker repo")
+    parser.add_argument("--repo", type=str, default="tgeving/jobtracker-backend", help="Source GitHub repository")
+    parser.add_argument("--local-path", type=str, default="../jobtracker-backend", help="Local path to backend repo")
     parser.add_argument("--pr", type=int, default=None, help="Specific PR number")
     parser.add_argument("--run-tests", action="store_true", help="Execute Pytest & Playwright regression suites")
     parser.add_argument("--open-pr", action="store_true", help="Open Human Review PR for generated tests")

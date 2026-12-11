@@ -37,25 +37,44 @@ def fetch_latest_merged_pr(repo_slug: str, base_branch: str = "main") -> dict | 
     return None
 
 
-def detect_changed_domains(repo_slug: str, local_path: str | None, pr_number: int | None) -> dict[str, bool]:
-    """Determines whether backend/ and/or UI/ were modified."""
+def detect_changed_domains(
+    repo_slug: str,
+    local_path: str | None,
+    pr_number: int | None,
+    domain_hint: str | None = None,
+) -> dict[str, bool]:
+    """Determines whether backend and/or frontend changes are present."""
+    if domain_hint == "backend":
+        return {"backend": True, "frontend": False}
+    if domain_hint == "frontend":
+        return {"backend": False, "frontend": True}
+
     if pr_number:
         url = f"https://github.com/{repo_slug}/pull/{pr_number}.diff"
         req = urllib.request.Request(url, headers={"User-Agent": "jobtracker-master-dev-agent"})
         with urllib.request.urlopen(req, timeout=10) as resp:
             diff_text = resp.read().decode("utf-8")
-    else:
+    elif local_path:
         repo_dir = Path(local_path).expanduser().resolve()
         diff_text = subprocess.run(
             ["git", "-C", str(repo_dir), "diff", "HEAD~1", "HEAD", "--name-only"],
             capture_output=True,
             text=True,
         ).stdout
+    else:
+        return {"backend": False, "frontend": False}
 
-    return {
-        "backend": "backend/" in diff_text,
-        "frontend": "UI/" in diff_text,
-    }
+    has_be_markers = ("backend/" in diff_text) or bool(re.search(r"\.py\b", diff_text))
+    has_fe_markers = ("UI/" in diff_text) or ("frontend/" in diff_text) or bool(
+        re.search(r"\.(tsx?|jsx?|css|html)\b", diff_text)
+    )
+
+    if "backend" in repo_slug.lower() and not has_fe_markers:
+        return {"backend": True, "frontend": False}
+    if "frontend" in repo_slug.lower() and not has_be_markers:
+        return {"backend": False, "frontend": True}
+
+    return {"backend": has_be_markers, "frontend": has_fe_markers}
 
 
 def format_ready_for_testing_summary(handoff: dict) -> str:
@@ -84,7 +103,17 @@ def format_ready_for_testing_summary(handoff: dict) -> str:
     return "\n".join(lines)
 
 
-def run_master_dev_agent(repo_slug: str, local_path: str | None, pr_number: int | None, out_json: str, out_md: str) -> dict:
+def run_master_dev_agent(
+    repo_slug: str,
+    local_path: str | None,
+    pr_number: int | None,
+    out_json: str,
+    out_md: str,
+    be_repo_slug: str = "tgeving/jobtracker-backend",
+    be_local_path: str | None = "../jobtracker-backend",
+    fe_repo_slug: str = "tgeving/jobtracker-frontend",
+    fe_local_path: str | None = "../jobtracker-frontend",
+) -> dict:
     pr_meta = None
     if pr_number is None and local_path is None:
         pr_meta = fetch_latest_merged_pr(repo_slug)
@@ -106,12 +135,16 @@ def run_master_dev_agent(repo_slug: str, local_path: str | None, pr_number: int 
     }
 
     if domains["backend"]:
-        be_diff = get_be_diff(repo_slug, local_path, pr_arg, subdir="backend")
+        target_be_repo = be_repo_slug if pr_arg else repo_slug
+        target_be_local = be_local_path if not pr_arg else None
+        be_diff = get_be_diff(target_be_repo, target_be_local, pr_arg, subdir=None)
         spec = get_openapi_spec()
         handoff_payload["agent_prompts"]["be_dev_agent"] = build_be_dev_prompt(pr_id, be_diff, spec)
 
     if domains["frontend"]:
-        fe_diff = get_fe_diff(repo_slug, local_path, pr_arg, subdir="UI")
+        target_fe_repo = fe_repo_slug if pr_arg else repo_slug
+        target_fe_local = fe_local_path if not pr_arg else None
+        fe_diff = get_fe_diff(target_fe_repo, target_fe_local, pr_arg, subdir=None)
         handoff_payload["agent_prompts"]["fe_dev_agent"] = build_fe_dev_prompt(pr_id, fe_diff)
 
     summary_md = format_ready_for_testing_summary(handoff_payload)
@@ -128,8 +161,12 @@ def run_master_dev_agent(repo_slug: str, local_path: str | None, pr_number: int 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Master Dev Agent: tracks merged PRs and formats Ready for Testing summaries.")
-    parser.add_argument("--repo", type=str, default="tgeving/jobTracker", help="Target GitHub repo slug")
-    parser.add_argument("--local-path", type=str, default="../jobTracker", help="Local path to jobTracker repo")
+    parser.add_argument("--repo", type=str, default="tgeving/jobtracker-backend", help="Primary GitHub repo slug")
+    parser.add_argument("--local-path", type=str, default="../jobtracker-backend", help="Primary local repo path")
+    parser.add_argument("--be-repo", type=str, default="tgeving/jobtracker-backend", help="Backend GitHub repo slug")
+    parser.add_argument("--be-local-path", type=str, default="../jobtracker-backend", help="Local path to jobtracker-backend")
+    parser.add_argument("--fe-repo", type=str, default="tgeving/jobtracker-frontend", help="Frontend GitHub repo slug")
+    parser.add_argument("--fe-local-path", type=str, default="../jobtracker-frontend", help="Local path to jobtracker-frontend")
     parser.add_argument("--pr", type=int, default=None, help="Specific PR number")
     parser.add_argument("--latest-merged", action="store_true", help="Detect latest PR merged into main via GitHub API")
     parser.add_argument("--out", type=str, default="artifacts/dev_handoff.json", help="Output JSON handoff path")
@@ -137,5 +174,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     local_target = None if (args.pr or args.latest_merged) else args.local_path
-    result = run_master_dev_agent(args.repo, local_target, args.pr, args.out, args.summary_out)
+    result = run_master_dev_agent(
+        repo_slug=args.repo,
+        local_path=local_target,
+        pr_number=args.pr,
+        out_json=args.out,
+        out_md=args.summary_out,
+        be_repo_slug=args.be_repo,
+        be_local_path=args.be_local_path,
+        fe_repo_slug=args.fe_repo,
+        fe_local_path=args.fe_local_path,
+    )
     print(result["ready_for_testing_summary"])

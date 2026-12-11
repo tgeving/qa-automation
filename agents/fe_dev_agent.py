@@ -1,20 +1,30 @@
 import argparse
-import subprocess
 from pathlib import Path
+import subprocess
 import urllib.request
 
 
-def filter_diff_by_subdir(diff_text: str, subdir: str) -> str:
+def filter_diff_by_subdir(diff_text: str, subdir: str | None) -> str:
+    if not subdir:
+        return diff_text
+    cleaned = subdir.strip("/")
+    if not cleaned:
+        return diff_text
     sections = diff_text.split("diff --git ")
     matched = [
         "diff --git " + sec
         for sec in sections[1:]
-        if f"a/{subdir}/" in sec.splitlines()[0] or f"b/{subdir}/" in sec.splitlines()[0]
+        if f"a/{cleaned}/" in sec.splitlines()[0] or f"b/{cleaned}/" in sec.splitlines()[0]
     ]
     return "".join(matched)
 
 
-def get_diff(repo_slug: str, local_path: str | None, pr_number: str | None, subdir: str = "UI") -> str:
+def get_diff(
+    repo_slug: str,
+    local_path: str | None,
+    pr_number: str | None,
+    subdir: str | None = None,
+) -> str:
     # Mode 1: Real GitHub PR diff directly via HTTPS (no gh CLI needed)
     if pr_number:
         url = f"https://github.com/{repo_slug}/pull/{pr_number}.diff"
@@ -24,14 +34,16 @@ def get_diff(repo_slug: str, local_path: str | None, pr_number: str | None, subd
         scoped = filter_diff_by_subdir(full_diff, subdir)
         return scoped if scoped.strip() else full_diff
 
-    # Mode 2: Local Git repo diff scoped to subdir
+    # Mode 2: Local Git repo diff (optionally scoped to subdir)
     if local_path:
         repo_dir = Path(local_path).expanduser().resolve()
         if not repo_dir.exists():
             raise FileNotFoundError(f"Local repo not found at: {repo_dir}")
 
+        path_args = ["--", subdir.strip("/")] if subdir and subdir.strip("/") else []
+
         working_diff = subprocess.run(
-            ["git", "-C", str(repo_dir), "diff", "HEAD", "--", subdir],
+            ["git", "-C", str(repo_dir), "diff", "HEAD", *path_args],
             capture_output=True,
             text=True,
         ).stdout
@@ -39,14 +51,16 @@ def get_diff(repo_slug: str, local_path: str | None, pr_number: str | None, subd
             return working_diff
 
         commit_diff = subprocess.run(
-            ["git", "-C", str(repo_dir), "diff", "HEAD~1", "HEAD", "--", subdir],
+            ["git", "-C", str(repo_dir), "diff", "HEAD~1", "HEAD", *path_args],
             capture_output=True,
             text=True,
         ).stdout
         if commit_diff.strip():
             return commit_diff
 
-    raise RuntimeError(f"No PR number provided and no local git diff found for '{subdir}'.")
+    raise RuntimeError(
+        f"No PR number provided and no local git diff found for '{repo_slug}' (subdir={subdir or 'root'})."
+    )
 
 
 def build_fe_dev_prompt(pr_number: int, diff_text: str) -> str:
@@ -58,7 +72,7 @@ def build_fe_dev_prompt(pr_number: int, diff_text: str) -> str:
         "\nReturn ONLY valid JSON conforming to this schema:\n",
         schema_text,
         f"\nRepository: jobtracker-frontend\nPR Number: {pr_number}\n\n",
-        "Git Diff (UI/):\n```diff\n",
+        "Git Diff (frontend):\n```diff\n",
         diff_text[:12000],
         "\n```\n",
     ]
@@ -68,9 +82,10 @@ def build_fe_dev_prompt(pr_number: int, diff_text: str) -> str:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run FE Dev Agent against a local repo or GitHub PR.")
     parser.add_argument("--pr", type=str, default=None, help="GitHub PR number")
-    parser.add_argument("--repo", type=str, default="tgeving/jobTracker", help="GitHub owner/repo slug")
-    parser.add_argument("--local-path", type=str, default="../jobTracker", help="Path to local jobTracker repo")
+    parser.add_argument("--repo", type=str, default="tgeving/jobtracker-frontend", help="GitHub owner/repo slug")
+    parser.add_argument("--local-path", type=str, default="../jobtracker-frontend", help="Path to local jobtracker-frontend repo")
+    parser.add_argument("--subdir", type=str, default=None, help="Optional subdirectory filter (e.g. 'UI' for monorepos)")
     args = parser.parse_args()
 
-    diff = get_diff(args.repo, args.local_path, args.pr, subdir="UI")
+    diff = get_diff(args.repo, args.local_path, args.pr, subdir=args.subdir)
     print(build_fe_dev_prompt(int(args.pr or 0), diff))
