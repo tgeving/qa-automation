@@ -1,3 +1,6 @@
+#### 5. Update `.github/workflows/qa-suite.yml`
+Add a Python validation step so GitHub Actions verifies your schema and agent scripts on every PR:
+
 name: QA Automation Suite
 
 on:
@@ -6,13 +9,17 @@ on:
   workflow_dispatch:
 
 jobs:
-  scaffold-verify:
+  validate-agents:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify Agent & Test Conventions
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify Conventions & Agent Scripts
         run: |
           test -f agents/CONVENTIONS.md
-          test -d tests/api
-          test -d tests/e2e
-          echo "QA Automation scaffold verified!"
+          python -m json.tool agents/schemas/acceptance_criteria.schema.json > /dev/null
+          python -m py_compile agents/be_dev_agent.py agents/fe_dev_agent.py
+          echo "Dev Agents & AC Schema verified!"
