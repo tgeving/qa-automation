@@ -1,25 +1,37 @@
-#### 5. Update `.github/workflows/qa-suite.yml`
-Add a Python validation step so GitHub Actions verifies your schema and agent scripts on every PR:
-
 name: QA Automation Suite
 
 on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Optional PR number in tgeving/jobTracker to triage"
+        required: false
+        default: ""
 
 jobs:
-  validate-agents:
+  qa-orchestration:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Verify Conventions & Agent Scripts
-      run: |
+
+      - name: Verify Conventions & Compile All Agents
+        run: |
           test -f agents/CONVENTIONS.md
           python -m json.tool agents/schemas/acceptance_criteria.schema.json > /dev/null
-          python -m py_compile agents/be_dev_agent.py agents/fe_dev_agent.py agents/master_dev_agent.py agents/qa_agent.py agents/subagents/be_test_subagent.py agents/subagents/fe_test_subagent.py agents/subagents/manual_test_subagent.py
-          echo "All Dev and QA Agents verified!"
+          python -m py_compile agents/be_dev_agent.py agents/fe_dev_agent.py agents/master_dev_agent.py agents/qa_agent.py agents/qa_master.py agents/subagents/be_test_subagent.py agents/subagents/fe_test_subagent.py agents/subagents/manual_test_subagent.py
+          echo "All 8 agent modules and schemas compiled cleanly!"
+
+      - name: Upload QA Orchestration Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-agent-artifacts
+          path: artifacts/
+          if-no-files-found: ignore
