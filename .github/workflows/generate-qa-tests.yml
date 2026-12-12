@@ -21,7 +21,7 @@ jobs:
       pull-requests: write
 
     steps:
-      - name: Checkout jobtracker-qa-automation
+      - name: Checkout qa-automation
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.QA_AUTOMATION_PAT }}
