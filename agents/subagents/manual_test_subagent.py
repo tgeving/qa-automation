@@ -1,13 +1,19 @@
 from pathlib import Path
+from typing import Optional
 
 
-def generate_manual_test_plan(pr_number: int, ac_items: list[dict], out_dir: str = "artifacts") -> Path:
-    target_dir = Path(out_dir)
+def generate_manual_test_plan(
+    pr_number: int,
+    ac_items: list[dict],
+    out_dir: Optional[str] = None,
+    project_key: str = "jobtracker",
+) -> Path:
+    target_dir = Path(out_dir) if out_dir else Path("artifacts") / project_key
     target_dir.mkdir(parents=True, exist_ok=True)
     file_path = target_dir / f"manual_test_plan_pr_{pr_number}.md"
 
     lines = [
-        f"# Manual & Exploratory Test Plan — PR #{pr_number}",
+        f"# Manual & Exploratory Test Plan — `{project_key}` PR #{pr_number}",
         "",
         "## Human Verification Checklist",
     ]
