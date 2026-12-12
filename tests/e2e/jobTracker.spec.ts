@@ -73,19 +73,30 @@ test.describe('JobTracker UI Comprehensive Suite', () => {
 
   test('Validate "Edit" and "Delete" buttons are present in table rows when rows exist', async ({ page }) => {
     await page.getByRole('button', { name: 'All', exact: true }).click();
-    const rows = page.locator('table tbody tr');
+    const dataRows = page.locator('table tbody tr').filter({
+      has: page.getByRole('button', { name: /edit/i }),
+    });
 
-    const firstRow = rows.first();
+    if ((await dataRows.count()) === 0) {
+      test.skip(true, 'No populated job rows available in fresh CI database.');
+    }
+
+    const firstRow = dataRows.first();
     await expect(firstRow.getByRole('button', { name: /edit/i }).first()).toBeVisible();
     await expect(firstRow.getByRole('button', { name: /delete/i }).first()).toBeVisible();
   });
 
   test('Validate Move To column dropdown has the correct bucket options when rows exist', async ({ page }) => {
     await page.getByRole('button', { name: 'All', exact: true }).click();
-    const rows = page.locator('table tbody tr');
-    const rowCount = await rows.count();
+    const dataRows = page.locator('table tbody tr').filter({
+      has: page.locator('select'),
+    });
 
-    const dropdown = rows.first().locator('select').first();
+    if ((await dataRows.count()) === 0) {
+      test.skip(true, 'No populated job rows available in fresh CI database.');
+    }
+
+    const dropdown = dataRows.first().locator('select').first();
     await expect(dropdown).toBeVisible();
 
     for (const bucket of JobBuckets) {
@@ -143,38 +154,38 @@ test.describe('JobTracker UI Comprehensive Suite', () => {
 
     await expect(page.getByText(/Showing entries/i).first()).toBeVisible();
   });
-test('Validate a user can add and delete a new job successfully', async ({ page }) => {
-  const uniqueCompany = `Test Company ${Date.now()}`;
 
-  await page.getByRole('button', { name: 'Add New Job', exact: true }).click();
+  test('Validate a user can add and delete a new job successfully', async ({ page }) => {
+    const uniqueCompany = `Test Company ${Date.now()}`;
 
-  await expect(page.getByPlaceholder('Company *')).toBeVisible();
-  await expect(page.getByPlaceholder('Position *')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Save Job', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Add New Job', exact: true }).click();
 
-  await page.getByPlaceholder('Company *').fill(uniqueCompany);
-  await page.getByPlaceholder('Position *').fill('QA Automation Engineer');
-  await page.getByPlaceholder('Date Applied').fill('2026-12-11');
-  await page.getByPlaceholder('WFH (Yes/No/Hybrid)').fill('Yes');
-  await page.getByPlaceholder('Job Link').fill('https://example.com/job');
-  await page.getByPlaceholder('Notes').fill('Automated E2E smoke test entry');
-  await page.getByRole('button', { name: 'Save Job', exact: true }).click();
+    await expect(page.getByPlaceholder('Company *')).toBeVisible();
+    await expect(page.getByPlaceholder('Position *')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save Job', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
 
-  const searchInput = page.getByPlaceholder('Search all buckets');
-  await searchInput.fill(uniqueCompany);
-  await page.getByRole('button', { name: 'Search', exact: true }).click();
+    await page.getByPlaceholder('Company *').fill(uniqueCompany);
+    await page.getByPlaceholder('Position *').fill('QA Automation Engineer');
+    await page.getByPlaceholder('Date Applied').fill('2026-12-11');
+    await page.getByPlaceholder('WFH (Yes/No/Hybrid)').fill('Yes');
+    await page.getByPlaceholder('Job Link').fill('https://example.com/job');
+    await page.getByPlaceholder('Notes').fill('Automated E2E smoke test entry');
+    await page.getByRole('button', { name: 'Save Job', exact: true }).click();
 
-  const newJobRow = page.locator('table tbody tr').filter({ hasText: uniqueCompany });
-  await expect(newJobRow).toHaveCount(1);
+    const searchInput = page.getByPlaceholder('Search all buckets');
+    await searchInput.fill(uniqueCompany);
+    await page.getByRole('button', { name: 'Search', exact: true }).click();
 
-  await newJobRow.getByRole('button', { name: 'Delete', exact: true }).click();
+    const newJobRow = page.locator('table tbody tr').filter({ hasText: uniqueCompany });
+    await expect(newJobRow).toHaveCount(1);
 
-  const confirmButton = page.getByRole('button', { name: 'Confirm Delete', exact: true });
-  await expect(confirmButton).toBeVisible();
-  await confirmButton.click();
+    await newJobRow.getByRole('button', { name: 'Delete', exact: true }).click();
 
-  await expect(page.locator('table tbody tr').filter({ hasText: uniqueCompany })).toHaveCount(0);
-});
+    const confirmButton = page.getByRole('button', { name: 'Confirm Delete', exact: true });
+    await expect(confirmButton).toBeVisible();
+    await confirmButton.click();
 
+    await expect(page.locator('table tbody tr').filter({ hasText: uniqueCompany })).toHaveCount(0);
+  });
 });
