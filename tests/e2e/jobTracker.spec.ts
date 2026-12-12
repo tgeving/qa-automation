@@ -171,8 +171,18 @@ test.describe('JobTracker UI Comprehensive Suite', () => {
     await page.getByPlaceholder('WFH (Yes/No/Hybrid)').fill('Yes');
     await page.getByPlaceholder('Job Link').fill('https://example.com/job');
     await page.getByPlaceholder('Notes').fill('Automated E2E smoke test entry');
-    await page.getByRole('button', { name: 'Save Job', exact: true }).click();
 
+    const saveResponsePromise = page.waitForResponse(
+      (res) => res.request().method() === 'POST' && res.url().includes('/api/')
+    );
+    await page.getByRole('button', { name: 'Save Job', exact: true }).click();
+    const saveResponse = await saveResponsePromise;
+    expect(
+      saveResponse.ok(),
+      `POST failed with ${saveResponse.status()}: ${await saveResponse.text()}`
+    ).toBeTruthy();
+
+    await page.getByRole('button', { name: 'All', exact: true }).click();
     const searchInput = page.getByPlaceholder('Search all buckets');
     await searchInput.fill(uniqueCompany);
     await page.getByRole('button', { name: 'Search', exact: true }).click();
