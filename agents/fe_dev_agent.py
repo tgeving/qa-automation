@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import urllib.request
+from project_context import resolve_project, load_project_context
 
 
 def filter_diff_by_subdir(diff_text: str, subdir: str | None) -> str:
@@ -85,7 +86,11 @@ if __name__ == "__main__":
     parser.add_argument("--repo", type=str, default="tgeving/jobtracker-frontend", help="GitHub owner/repo slug")
     parser.add_argument("--local-path", type=str, default="../jobtracker-frontend", help="Path to local jobtracker-frontend repo")
     parser.add_argument("--subdir", type=str, default=None, help="Optional subdirectory filter (e.g. 'UI' for monorepos)")
+    parser.add_argument( "--project", default=None, help="Target project context key (e.g. jobtracker, holiday_inventory). Auto-detected from --repo if omitted.")
     args = parser.parse_args()
 
+    project_key = resolve_project(project=args.project, repo=getattr(args, "repo", None))
+    project_context_md = load_project_context(project_key)
+    
     diff = get_diff(args.repo, args.local_path, args.pr, subdir=args.subdir)
     print(build_fe_dev_prompt(int(args.pr or 0), diff))

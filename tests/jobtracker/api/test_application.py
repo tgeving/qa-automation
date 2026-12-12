@@ -1,7 +1,7 @@
 import pytest
 import requests  # <-- Needs to be plural
 from requests import codes
-from tests.api.lib.get_buckets import GetBuckets
+from tests.jobtracker.api.lib.get_buckets import GetBuckets
 
 
 class TestApplication:
