@@ -14,3 +14,6 @@ playwright-report/
 artifacts/
 test-results/
 playwright-report/
+
+*.code-workspace
+package-lock.json
