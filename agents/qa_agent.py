@@ -1,6 +1,8 @@
 """
-QA Agent — Consumes Dev Handoff + QA Architect Placement Plan, applies test updates
-via BE/FE/Manual subagents, and opens an AI-Generated QA PR for human review.
+QA Agent — Executes QA Architect placement decisions via BE/FE/Manual subagents,
+determines targeted PR smoke vs. full regression execution scope, keeps
+artifacts/<project>/TEST_PLAN.md updated from agents/templates/test_plan_template.md,
+and opens an AI-Generated QA PR.
 """
 from __future__ import annotations
 
@@ -8,6 +10,7 @@ import argparse
 import json
 import os
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +22,76 @@ from subagents.be_test_subagent import apply_be_placement
 from subagents.fe_test_subagent import apply_fe_placement
 
 ROOT = Path(__file__).resolve().parent.parent
+TEST_PLAN_TEMPLATE = ROOT / "agents" / "templates" / "test_plan_template.md"
 
 
 def _git(*args: str) -> str:
     res = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True)
     return res.stdout.strip()
+
+
+def determine_execution_mode(handoff: dict[str, Any], decisions: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Determines whether a code push warrants targeted PR tests or a full regression run:
+      - Full regression: schema/migration changes, shared lib/ edits, >3 ACs, or PR merged/release event.
+      - Targeted smoke: small scoped feature/bugfix PR with <=3 ACs.
+    """
+    event_name = str(handoff.get("event_name") or "").lower()
+    changed_files = [str(f).lower() for f in handoff.get("changed_files", [])]
+    touches_core = any(
+        k in f for f in changed_files for k in ("schema", "migration", "model", "auth", "database", "main.py", "app.tsx")
+    )
+
+    if event_name in ("push", "merge", "release") or touches_core or len(decisions) > 3:
+        return {
+            "mode": "FULL_REGRESSION",
+            "reason": "Core schema/entrypoint touched, merge/push event, or >3 Acceptance Criteria.",
+        }
+    return {
+        "mode": "TARGETED_PR_SMOKE",
+        "reason": "Scoped App PR change; run impacted test files first before full regression.",
+    }
+
+
+def _render_initial_test_plan(project: str) -> str:
+    if TEST_PLAN_TEMPLATE.exists():
+        return TEST_PLAN_TEMPLATE.read_text(encoding="utf-8").replace("{{project}}", project)
+    return f"# Master Test Plan — `{project}`\n\nLiving test plan tracking both automated and manual coverage.\n"
+
+
+def update_master_test_plan(
+    project: str,
+    app_repo: str,
+    app_pr_number: int,
+    decisions: list[dict[str, Any]],
+    manual_acs: list[dict[str, Any]],
+    execution_strategy: dict[str, Any],
+) -> str:
+    artifacts_dir = ROOT / "artifacts" / project
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    plan_path = artifacts_dir / "TEST_PLAN.md"
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    auto_lines = "\n".join(
+        f"- `{d['ac_id']}` | **{d['layer']}** | `{d['action']}` → `{d['target_file']}` — {d['rationale']}"
+        for d in decisions
+    ) or "- No automated test updates in this run."
+
+    manual_lines = "\n".join(
+        f"- `{m.get('id', 'MANUAL')}` | **{m.get('title', 'Exploratory Check')}** — {m.get('description', '')}"
+        for m in manual_acs
+    ) or "- No manual-only checks required in this run."
+
+    entry_block = (
+        f"\n### Run Update — {timestamp} (`{app_repo}` App PR #{app_pr_number})\n"
+        f"- **Execution Strategy:** `{execution_strategy['mode']}` ({execution_strategy['reason']})\n\n"
+        f"#### Automated Coverage\n{auto_lines}\n\n"
+        f"#### Manual / Exploratory Coverage\n{manual_lines}\n"
+    )
+
+    existing = plan_path.read_text(encoding="utf-8") if plan_path.exists() else _render_initial_test_plan(project)
+    plan_path.write_text(existing.rstrip() + "\n" + entry_block, encoding="utf-8")
+    return plan_path.relative_to(ROOT).as_posix()
 
 
 def open_ai_generated_qa_pr(
@@ -92,20 +160,34 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
 
     app_repo = handoff.get("app_repo") or handoff.get("source_repo") or f"tgeving/{project}"
     app_pr_number = int(handoff.get("app_pr_number") or handoff.get("pr_number") or 0)
+
+    all_acs = handoff.get("acceptance_criteria", [])
+    manual_acs = [ac for ac in all_acs if ac.get("automatable") is False or ac.get("layer") == "manual"]
     acs_by_id = {
         (ac.get("id") or f"AC-{i}"): ac
-        for i, ac in enumerate(handoff.get("acceptance_criteria", []), start=1)
+        for i, ac in enumerate(all_acs, start=1)
     }
 
     placement_plan = run_qa_architect(project, handoff_path)
+    decisions = placement_plan.get("decisions", [])
+    execution_strategy = determine_execution_mode(handoff, decisions)
     touched_files: list[str] = []
 
-    for decision in placement_plan.get("decisions", []):
+    for decision in decisions:
         ac = acs_by_id.get(decision["ac_id"], {"id": decision["ac_id"]})
         if decision["layer"] == "backend":
             touched_files.extend(apply_be_placement(project, app_pr_number, ac, decision))
         else:
             touched_files.extend(apply_fe_placement(project, app_pr_number, ac, decision))
+
+    test_plan_path = update_master_test_plan(
+        project=project,
+        app_repo=app_repo,
+        app_pr_number=app_pr_number,
+        decisions=decisions,
+        manual_acs=manual_acs,
+        execution_strategy=execution_strategy,
+    )
 
     ai_qa_pr_info: dict[str, Any] = {}
     if open_pr and touched_files:
@@ -121,7 +203,10 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
         "project": project,
         "app_repo": app_repo,
         "app_pr_number": app_pr_number,
-        "placement_decisions": placement_plan.get("decisions", []),
+        "execution_strategy": execution_strategy,
+        "master_test_plan_path": test_plan_path,
+        "placement_decisions": decisions,
+        "manual_test_items": manual_acs,
         "touched_test_files": sorted(set(touched_files)),
         "ai_generated_qa_pr": ai_qa_pr_info,
         "human_review_required": True,

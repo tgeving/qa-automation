@@ -15,14 +15,15 @@ To keep application changes clearly separated from automated test authoring, the
 
 ```mermaid
 flowchart TB
-    subgraph Upstream ["0. Upstream Requirements"]
+    subgraph Upstream ["0. Upstream Requirements & KBA Store"]
         PRD["Feature PRD / Spec"] --> PRDAgent["PRD Agent<br/>agents/prd_agent.py"]
-        PRDAgent --> PRDReport["artifacts/prd_gap_report.md<br/>(Validates against prd_template.md)"]
+        KBA["Domain KBAs<br/>agents/knowledge_base/*.md"] --> PRDAgent
+        PRDAgent --> PRDReport["artifacts/prd_gap_report.md<br/>(Checks ACs, MVP, Migrations, Auth, Flags)"]
     end
 
     subgraph AppRepo ["1. App Repo (jobtracker / holiday_inventory)"]
         AppPR["App PR #N or Local Diff"] --> ExistingCI["CI Regression Check<br/>Runs existing tests on qa-automation@main"]
-        AppPR --> MasterDev["Master Dev Agent<br/>agents/master_dev_agent.py<br/>+ project_context.py"]
+        AppPR --> MasterDev["Master Dev Agent<br/>agents/master_dev_agent.py<br/>+ project_context.py (m:m repo knowledge)"]
         MasterDev --> BEDev["BE Dev Agent<br/>agents/be_dev_agent.py<br/>(FastAPI /openapi.json + DB/API diffs)"]
         MasterDev --> FEDev["FE Dev Agent<br/>agents/fe_dev_agent.py<br/>(React / Vite / TS UI diffs)"]
         BEDev --> DevHandoff["Dev Handoff Contract<br/>artifacts/&lt;project&gt;/dev_handoff.json<br/>+ dev_handoff_summary.md"]
@@ -34,10 +35,11 @@ flowchart TB
         QAArch --> Inventory["artifacts/&lt;project&gt;/suite_inventory.json"]
         QAArch --> PlacementPlan["Suite Placement Plan<br/>artifacts/&lt;project&gt;/suite_placement_plan.json<br/>(update_existing | append | create_new_file)"]
 
-        PlacementPlan --> QAAgent["QA Agent<br/>agents/qa_agent.py"]
+        PlacementPlan --> QAAgent["QA Agent<br/>agents/qa_agent.py<br/>(Targeted Smoke vs. Full Regression Router)"]
         QAAgent --> BESub["BE Test Sub-Agent<br/>tests/&lt;project&gt;/api/*.py"]
         QAAgent --> FESub["FE Test Sub-Agent<br/>tests/&lt;project&gt;/e2e/*.spec.ts"]
-        QAAgent --> ManualSub["Manual Test Sub-Agent<br/>Exploratory / Non-Automatable Checklist"]
+        QAAgent --> ManualSub["Manual Test Sub-Agent<br/>Non-Automatable Checklist"]
+        QAAgent --> TestPlan["Living Master Test Plan<br/>artifacts/&lt;project&gt;/TEST_PLAN.md<br/>(from test_plan_template.md)"]
 
         BESub --> AIQAPR["AI-Generated QA PR<br/>branch: ai-qa/&lt;project&gt;/app-pr-N<br/>title: [AI-Generated QA][&lt;project&gt;] ...<br/>labels: ai-generated-qa, needs-human-review"]
         FESub --> AIQAPR
@@ -46,15 +48,18 @@ flowchart TB
         AIQAPR --> HumanMerge["Human Review &amp; Merge to main"]
     end
 
-    subgraph Orchestration ["3. QA Master Execution & Failure Triage (agents/qa_master.py)"]
-        QAMaster["QA Master Orchestrator"] --> RunPytest["pytest tests/&lt;project&gt;/api -v"]
-        QAMaster --> RunPW["npx playwright test tests/&lt;project&gt;/e2e"]
+    subgraph Orchestration ["3. QA Master Governance, CI Execution & Self-Heal (agents/qa_master.py)"]
+        QAMaster["QA Master Orchestrator"] --> ConvGate["Convention Audit Gate<br/>(Blocks .nth(), XPath, bad naming)"]
+        ConvGate --> RunPytest["pytest tests/&lt;project&gt;/api -v"]
+        ConvGate --> RunPW["npx playwright test tests/&lt;project&gt;/e2e"]
         RunPytest --> Classify{"Failure Classification"}
         RunPW --> Classify
         Classify -->|All Pass| Passed["PASSED"]
-        Classify -->|Locator / Selector / Schema Drift| Drift["TEST_DRIFT_SELF_HEAL_CANDIDATE"]
+        Classify -->|Locator / Schema Drift| SelfHeal["Self-Heal Pass via QA Agent<br/>&amp; Automatic Suite Rerun"]
+        SelfHeal --> Classify
         Classify -->|App Regression / 500 Error| Defect["APP_DEFECT_RELEASE_BLOCKED"]
-        Classify --> MasterReport["artifacts/&lt;project&gt;/qa_master_report.json"]
+        Classify --> Tracker["Issue Tracker Sync<br/>agents/issue_tracker.py<br/>(Jira API + tracking_tickets.json)"]
+        Tracker --> MasterReport["artifacts/&lt;project&gt;/qa_master_report.json"]
     end
 
     PRDReport -.-> AppPR
@@ -99,7 +104,7 @@ npx playwright install chromium
 ## Configuration
 
 ### 1. Environment Variables
-Set the following environment variables locally (in your shell or CI secrets) depending on which agents and test suites you run:
+Set the following environment variables locally (in your shell or CI secrets) depending on which agents and integrations you run:
 
 | Variable | Required? | Default | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -107,6 +112,10 @@ Set the following environment variables locally (in your shell or CI secrets) de
 | `QA_AUTOMATION_REPO` | Optional | `tgeving/qa-automation` | Target repository where `qa_agent.py` opens AI-Generated QA PRs. |
 | `API_BASE_URL` | Optional (for API tests) | `http://localhost:8000` | Base URL used by Pytest API suites and BE Dev Agent OpenAPI schema inspection. |
 | `UI_BASE_URL` | Optional (for E2E tests) | `http://localhost:5173` | Base URL used by Playwright E2E specs (`playwright.config.ts`). |
+| `JIRA_BASE_URL` | Optional (for Jira sync) | None | Jira Cloud/Server base URL (e.g., `https://yourorg.atlassian.net`). |
+| `JIRA_USER_EMAIL` | Optional (for Jira sync) | None | Email/username for Jira REST API authentication. |
+| `JIRA_API_TOKEN` | Optional (for Jira sync) | None | API token for Jira REST API authentication. |
+| `JIRA_DEFAULT_ISSUE` | Optional (for Jira sync) | None | Fallback Jira issue key when `--jira-issue` is not passed on the CLI. |
 
 **Example (Windows PowerShell):**
 ```powershell
@@ -132,19 +141,20 @@ Each supported application has a canonical project key, repository mapping, doma
 
 | Agent | Module | Role & Output |
 | :--- | :--- | :--- |
-| **Project Context** | `agents/project_context.py` | Resolves canonical project keys (`jobtracker`, `holiday_inventory`) from `--project` or `--repo` and loads project domain context. |
-| **PRD Agent** | `agents/prd_agent.py` | Validates upstream feature PRDs against `agents/templates/prd_template.md` and outputs `artifacts/prd_gap_report.md`. |
+| **Project Context** | `agents/project_context.py` | Resolves canonical project keys (`jobtracker`, `holiday_inventory`) from `--project` or `--repo` and loads project domain context (`m:m` repo-to-project knowledge). |
+| **PRD Agent** | `agents/prd_agent.py` | Audits upstream PRDs against `agents/templates/prd_template.md` and `agents/knowledge_base/*.md` (checking ACs, MVP, DB migrations, legacy compatibility, permissions, and feature flags) and outputs `artifacts/prd_gap_report.md`. |
 | **Master Dev Agent** | `agents/master_dev_agent.py` | Inspects App PRs or local commits, dispatches diffs to BE/FE Dev Agents, and emits `artifacts/<project>/dev_handoff.json`. |
 | **BE & FE Dev Agents** | `agents/be_dev_agent.py`<br/>`agents/fe_dev_agent.py` | Analyze FastAPI `/openapi.json` + backend diffs and React/TypeScript diffs to emit JSON Acceptance Criteria. |
 | **QA Architect Agent** | `agents/qa_architect.py` | **Suite Knowledge Holder:** AST-indexes `tests/<project>/api/`, `e2e/`, and `lib/`, enforces `agents/CONVENTIONS.md`, and emits `suite_placement_plan.json` (`update_existing_test`, `append_to_existing_file`, or `create_new_file`). |
-| **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Dispatches backend, frontend, and manual ACs to `be_test_subagent.py`, `fe_test_subagent.py`, and `manual_test_subagent.py`, then opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
-| **QA Master** | `agents/qa_master.py` | End-to-end orchestrator executing the pipeline, running project-scoped regression suites, and classifying failures (`PASSED`, `TEST_DRIFT_SELF_HEAL_CANDIDATE`, or `APP_DEFECT_RELEASE_BLOCKED`). |
+| **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Selects `TARGETED_PR_SMOKE` vs. `FULL_REGRESSION`, dispatches ACs to BE/FE/Manual subagents, updates `artifacts/<project>/TEST_PLAN.md` (from `test_plan_template.md`), and opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
+| **Issue Tracker Sync** | `agents/issue_tracker.py` | Logs all orchestration events and PR links to Jira (when configured) and `artifacts/<project>/tracking_tickets.json`. |
+| **QA Master** | `agents/qa_master.py` | Top-level orchestrator enforcing `CONVENTIONS.md`, running project-scoped regression suites, triggering closed-loop self-healing + suite reruns on test drift, and syncing tracking records. |
 
 ## Usage Examples
 
-### 1. Validate an Upstream PRD (`PRD Agent`)
+### 1. Audit an Upstream PRD (`PRD Agent`)
 ```bash
-python agents/prd_agent.py --prd path/to/feature_prd.md
+python agents/prd_agent.py --prd agents/templates/prd_template.md
 ```
 
 ### 2. Run the QA Architect Standalone (Inspect Suite Inventory & Placement Plan)
@@ -156,13 +166,13 @@ python agents/qa_architect.py --project holiday_inventory
 
 ### 3. Run the Full End-to-End Pipeline (`QA Master`)
 ```bash
-# Local sibling repo diff mode + run regression suites
+# Local sibling repo diff mode + run regression suites + update TEST_PLAN.md
 python agents/qa_master.py --project jobtracker --run-tests
 
-# Triage a specific App PR in jobtracker-backend and run regression suites
-python agents/qa_master.py --repo tgeving/jobtracker-backend --app-pr 12 --run-tests
+# Triage a specific App PR in jobtracker-backend and log to Jira
+python agents/qa_master.py --repo tgeving/jobtracker-backend --app-pr 12 --jira-issue JT-42 --run-tests
 
-# Full CI automation mode: triage App PR, run tests, and open an AI-Generated QA PR
+# Full CI automation mode: triage App PR, validate conventions, run tests, and open an AI-Generated QA PR
 python agents/qa_master.py --repo tgeving/holiday_inventory --project holiday_inventory --app-pr 4 --run-tests --open-pr
 ```
 
@@ -185,14 +195,17 @@ qa-automation/
 │   └── qa-suite.yml                        # CI validation, orchestration, and artifact upload
 ├── agents/
 │   ├── CONVENTIONS.md                      # Cross-repo locator, API, and AI-Generated QA PR conventions
+│   ├── issue_tracker.py                    # Jira REST API & local tracking_tickets.json audit logger
 │   ├── project_context.py                  # Project resolver & markdown context loader
-│   ├── prd_agent.py                        # Upstream PRD requirements & schema validator
+│   ├── prd_agent.py                        # Upstream PRD & KBA requirements auditor
 │   ├── master_dev_agent.py                 # App PR tracker & Ready-for-Testing formatter
 │   ├── be_dev_agent.py                     # FastAPI/PostgreSQL domain diff analyzer
 │   ├── fe_dev_agent.py                     # React/Vite/TypeScript domain diff analyzer
 │   ├── qa_architect.py                     # Suite AST indexer, conventions holder & placement router
-│   ├── qa_agent.py                         # Placement executor & AI-Generated QA PR creator
-│   ├── qa_master.py                        # Top-level orchestrator & failure classifier
+│   ├── qa_agent.py                         # Placement executor, TEST_PLAN.md updater & AI-Generated QA PR creator
+│   ├── qa_master.py                        # Top-level orchestrator, convention gate & self-heal rerun loop
+│   ├── knowledge_base/
+│   │   └── README.md                       # Domain Knowledge Base Articles (KBAs) consulted by PRD Agent
 │   ├── projects/
 │   │   ├── jobtracker.md                   # JobFinder Application Tracker domain context
 │   │   └── holiday_inventory.md            # Holiday Village Inventory domain context
@@ -207,7 +220,8 @@ qa-automation/
 │   │   ├── fe_test_subagent.py             # Playwright E2E test updater/appender/generator
 │   │   └── manual_test_subagent.py         # Manual/exploratory test plan generator
 │   └── templates/
-│       └── prd_template.md                 # Baseline PRD template
+│       ├── prd_template.md                 # Baseline PRD template
+│       └── test_plan_template.md           # Baseline Master Test Plan template
 ├── tests/
 │   ├── jobtracker/
 │   │   ├── api/                            # Pytest suites for jobtracker-backend
@@ -217,5 +231,5 @@ qa-automation/
 │       ├── api/                            # Pytest suites for holiday_inventory backend
 │       ├── e2e/                            # Playwright specs for holiday_inventory UI
 │       └── lib/                            # Shared fixtures & helpers for holiday_inventory
-└── artifacts/                              # Project-scoped handoff JSONs, inventories & placement plans
+└── artifacts/                              # Project-scoped handoffs, inventories, TEST_PLAN.md & tracking logs
 ```
