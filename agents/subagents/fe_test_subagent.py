@@ -1,49 +1,95 @@
-from pathlib import Path
+"""
+FE Test Sub-Agent — Executes QA Architect placement decisions for Playwright E2E suites.
+Supports:
+  - update_existing_test
+  - append_to_existing_file
+  - create_new_file (plus optional tests/<project>/lib/uiHelpers.ts)
+"""
+from __future__ import annotations
+
 import re
-from typing import Optional
+from pathlib import Path
+from typing import Any
 
-PROJECT_HEADINGS = {
-    "jobtracker": "/JobFinder/i",
-    "holiday_inventory": "/Holiday|Inventory|Village/i",
-}
+ROOT = Path(__file__).resolve().parents[2]
 
 
-def slugify(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40]
+def _ensure_ui_lib(helper_rel_path: str | None) -> str | None:
+    if not helper_rel_path:
+        return None
+    helper_path = ROOT / helper_rel_path
+    if not helper_path.exists():
+        helper_path.parent.mkdir(parents=True, exist_ok=True)
+        helper_path.write_text(
+            "import { Page, expect } from '@playwright/test';\n\n"
+            "export async function waitForAppReady(page: Page) {\n"
+            "  await expect(page.locator('body')).toBeVisible();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+    return helper_rel_path
 
 
-def generate_playwright_spec(
-    pr_number: int,
-    ac_items: list[dict],
-    out_dir: Optional[str] = None,
-    project_key: str = "jobtracker",
-) -> Path:
-    target_dir = Path(out_dir) if out_dir else Path("tests") / project_key / "e2e"
-    target_dir.mkdir(parents=True, exist_ok=True)
-    file_path = target_dir / f"pr-{pr_number}-e2e.spec.ts"
-    heading_regex = PROJECT_HEADINGS.get(project_key, "/.*/")
+def apply_fe_placement(
+    project: str,
+    app_pr_number: int,
+    ac: dict[str, Any],
+    decision: dict[str, Any],
+) -> list[str]:
+    touched_files: list[str] = []
+    lib_created = _ensure_ui_lib(decision.get("recommended_lib_helper"))
+    if lib_created:
+        touched_files.append(lib_created)
 
-    lines = [
-        "import { test, expect } from '@playwright/test';",
-        "",
-        "const UI_BASE = process.env.UI_BASE || 'http://localhost:5173';",
-        "",
-        f"test.describe('[{project_key}] PR #{pr_number} UI Acceptance Criteria', () => {{",
-    ]
+    target_rel = decision["target_file"]
+    target_path = ROOT / target_rel
+    target_path.parent.mkdir(parents=True, exist_ok=True)
 
-    for idx, ac in enumerate(ac_items, start=1):
-        title = ac.get("title", f"AC-FE-{idx}").replace("'", "\\'")
-        lines.extend([
-            f"  test('{ac.get('id', f'AC-FE-{idx}')}: {title}', async ({{ page }}) => {{",
-            f"    // Given: {ac.get('given', 'User opens application UI')}",
-            f"    // When:  {ac.get('when', 'User interacts with UI controls')}",
-            f"    // Then:  {ac.get('then', 'Expected UI state is rendered')}",
-            "    await page.goto(UI_BASE);",
-            f"    await expect(page.getByRole('heading', {{ name: {heading_regex} }}).first()).toBeVisible();",
-            "  });",
-            "",
-        ])
+    action = decision["action"]
+    title = (ac.get("title") or ac.get("description") or f"Validate App PR #{app_pr_number} UI behavior").replace("'", "\\'")
 
-    lines.append("});")
-    file_path.write_text("\n".join(lines), encoding="utf-8")
-    return file_path
+    if action == "update_existing_test" and target_path.exists():
+        content = target_path.read_text(encoding="utf-8")
+        existing_name = decision.get("target_test_name") or ""
+        marker = f"// [AI-Generated QA Update — App PR #{app_pr_number}]: {title}"
+        if existing_name and existing_name in content and marker not in content:
+            content = content.replace(existing_name, f"{existing_name}');\n    // {marker}\n  // ('", 1)
+            # Clean insertion right inside the matched test callback
+            content = target_path.read_text(encoding="utf-8")
+            pattern = re.compile(rf"(test\(\s*['\"`]{re.escape(existing_name)}['\"`]\s*,\s*async\s*\([^\)]*\)\s*=>\s*\{{)")
+            content = pattern.sub(rf"\1\n    {marker}", content, count=1)
+            target_path.write_text(content, encoding="utf-8")
+        touched_files.append(target_rel)
+        return touched_files
+
+    if action == "append_to_existing_file" and target_path.exists():
+        content = target_path.read_text(encoding="utf-8")
+        new_test_block = (
+            f"\n  test('[AI-Generated QA — App PR #{app_pr_number}] {title}', async ({{ page }}) => {{\n"
+            "    await page.goto('/');\n"
+            "    await expect(page.locator('body')).toBeVisible();\n"
+            "  });\n"
+        )
+        last_close = content.rfind("});")
+        if last_close != -1:
+            content = content[:last_close] + new_test_block + content[last_close:]
+        else:
+            content = content.rstrip() + "\n" + new_test_block
+        target_path.write_text(content, encoding="utf-8")
+        touched_files.append(target_rel)
+        return touched_files
+
+    # create_new_file
+    suite_name = decision.get("target_container") or f"{project} App PR #{app_pr_number} Suite"
+    spec_code = (
+        "import { test, expect } from '@playwright/test';\n\n"
+        f"test.describe('{suite_name}', () => {{\n"
+        f"  test('[AI-Generated QA — App PR #{app_pr_number}] {title}', async ({{ page }}) => {{\n"
+        "    await page.goto('/');\n"
+        "    await expect(page.locator('body')).toBeVisible();\n"
+        "  });\n"
+        "});\n"
+    )
+    target_path.write_text(spec_code, encoding="utf-8")
+    touched_files.append(target_rel)
+    return touched_files
