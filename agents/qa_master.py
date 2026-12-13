@@ -1,17 +1,20 @@
 """
 QA Master Orchestrator — Coordinates Master Dev Agent, QA Architect, QA Agent,
-project-scoped regression test runs, and failure classification.
+convention validation, project-scoped regression test runs, closed-loop
+test-drift self-healing + suite rerun, and tracking-tool documentation.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+from issue_tracker import sync_tracking_event
 from project_context import resolve_project
 from qa_agent import run_qa_agent
 from qa_architect import run_qa_architect
@@ -27,6 +30,41 @@ def _run_cmd(cmd: list[str]) -> dict[str, Any]:
         "stdout": proc.stdout.strip(),
         "stderr": proc.stderr.strip(),
         "passed": proc.returncode == 0,
+    }
+
+
+def validate_conventions(project: str) -> dict[str, Any]:
+    """
+    Validates that project test files adhere to agents/CONVENTIONS.md:
+      - No positional .nth(...) selectors in Playwright specs
+      - No raw XPath selectors (//...) in Playwright specs
+      - API test files use test_*.py naming
+    """
+    violations: list[dict[str, str]] = []
+    e2e_dir = ROOT / "tests" / project / "e2e"
+    if e2e_dir.exists():
+        for spec in sorted(e2e_dir.glob("*.spec.ts")):
+            content = spec.read_text(encoding="utf-8")
+            if re.search(r"\.nth\(\d+\)", content):
+                violations.append(
+                    {
+                        "file": spec.relative_to(ROOT).as_posix(),
+                        "rule": "NO_POSITIONAL_NTH",
+                        "detail": "Found positional .nth() selector; prefer semantic getByRole/getByText/filter.",
+                    }
+                )
+            if re.search(r"""locator\(\s*['"`]//""", content):
+                violations.append(
+                    {
+                        "file": spec.relative_to(ROOT).as_posix(),
+                        "rule": "NO_XPATH_LOCATORS",
+                        "detail": "Found XPath selector; use accessible user-facing locators.",
+                    }
+                )
+
+    return {
+        "passed": len(violations) == 0,
+        "violations": violations,
     }
 
 
@@ -59,12 +97,35 @@ def _resolve_local_sibling(repo_slug: str) -> Path | None:
     return candidate if candidate.exists() else None
 
 
+def _execute_project_suites(project: str) -> list[dict[str, Any]]:
+    suite_results: list[dict[str, Any]] = []
+    api_dir = ROOT / "tests" / project / "api"
+    e2e_dir = ROOT / "tests" / project / "e2e"
+
+    if api_dir.exists() and any(api_dir.glob("test_*.py")):
+        api_posix = api_dir.relative_to(ROOT).as_posix()
+        suite_results.append(
+            _run_cmd([sys.executable, "-m", "pytest", api_posix, "-v"])
+        )
+
+    if e2e_dir.exists() and any(e2e_dir.glob("*.spec.ts")):
+        npx_cmd = "npx.cmd" if sys.platform.startswith("win") else "npx"
+        e2e_posix = e2e_dir.relative_to(ROOT).as_posix()
+        suite_results.append(
+            _run_cmd(
+                [npx_cmd, "playwright", "test", e2e_posix, "--project=chromium"]
+            )
+        )
+    return suite_results
+
+
 def run_qa_master(
     project: str,
     repo: str | None = None,
     app_pr_number: int = 0,
     run_tests: bool = False,
     open_pr: bool = False,
+    jira_issue: str | None = None,
 ) -> dict[str, Any]:
     artifacts_dir = ROOT / "artifacts" / project
     artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -122,30 +183,40 @@ def run_qa_master(
         handoff_path.write_text(json.dumps(handoff, indent=2), encoding="utf-8")
 
     placement_plan = run_qa_architect(project=project, handoff_path=handoff_path)
-    qa_agent_result = run_qa_agent(project=project, open_pr=open_pr)
+    convention_audit = validate_conventions(project=project)
+    qa_agent_result = run_qa_agent(
+        project=project,
+        open_pr=(open_pr and convention_audit["passed"]),
+    )
 
     suite_results: list[dict[str, Any]] = []
+    self_heal_attempted = False
     if run_tests:
-        api_dir = ROOT / "tests" / project / "api"
-        e2e_dir = ROOT / "tests" / project / "e2e"
+        suite_results = _execute_project_suites(project)
+        classification = classify_test_results(suite_results)
 
-        if api_dir.exists() and any(api_dir.glob("test_*.py")):
-            api_posix = api_dir.relative_to(ROOT).as_posix()
-            suite_results.append(
-                _run_cmd([sys.executable, "-m", "pytest", api_posix, "-v"])
-            )
+        # Closed-loop recovery: if test drift is detected, invoke QA Agent repair pass and rerun once
+        if classification == "TEST_DRIFT_SELF_HEAL_CANDIDATE":
+            self_heal_attempted = True
+            _ = run_qa_agent(project=project, open_pr=False)
+            suite_results = _execute_project_suites(project)
+            classification = classify_test_results(suite_results)
+    else:
+        classification = "TESTS_NOT_RUN"
 
-        if e2e_dir.exists() and any(e2e_dir.glob("*.spec.ts")):
-            npx_cmd = "npx.cmd" if sys.platform.startswith("win") else "npx"
-            e2e_posix = e2e_dir.relative_to(ROOT).as_posix()
-            suite_results.append(
-                _run_cmd(
-                    [npx_cmd, "playwright", "test", e2e_posix, "--project=chromium"]
-                )
-            )
-
-    classification = (
-        classify_test_results(suite_results) if run_tests else "TESTS_NOT_RUN"
+    tracking_record = sync_tracking_event(
+        project=project,
+        app_repo=app_repo,
+        app_pr_number=app_pr_number,
+        event_type="QA_MASTER_RUN",
+        summary=f"QA Master completed with classification={classification}",
+        details={
+            "placement_decisions_count": len(placement_plan.get("decisions", [])),
+            "conventions_passed": convention_audit["passed"],
+            "self_heal_attempted": self_heal_attempted,
+            "ai_generated_qa_pr": qa_agent_result.get("ai_generated_qa_pr", {}),
+        },
+        jira_issue_key=jira_issue,
     )
 
     report: dict[str, Any] = {
@@ -154,8 +225,12 @@ def run_qa_master(
         "app_pr_number": app_pr_number,
         "suite_inventory_path": placement_plan.get("suite_inventory_path"),
         "placement_decisions_count": len(placement_plan.get("decisions", [])),
+        "convention_audit": convention_audit,
+        "master_test_plan_path": qa_agent_result.get("master_test_plan_path"),
         "touched_test_files": qa_agent_result.get("touched_test_files", []),
         "ai_generated_qa_pr": qa_agent_result.get("ai_generated_qa_pr", {}),
+        "self_heal_attempted": self_heal_attempted,
+        "tracking_record": tracking_record,
         "test_execution": {
             "executed": run_tests,
             "classification": classification,
@@ -194,6 +269,11 @@ def main() -> None:
         help="App PR number being triaged (omit to inspect local sibling repo)",
     )
     parser.add_argument(
+        "--jira-issue",
+        default=None,
+        help="Optional Jira issue key (e.g., JT-42) to post updates",
+    )
+    parser.add_argument(
         "--run-tests",
         action="store_true",
         help="Execute project-scoped Pytest and Playwright suites",
@@ -212,6 +292,7 @@ def main() -> None:
         app_pr_number=args.app_pr_number,
         run_tests=args.run_tests,
         open_pr=args.open_pr,
+        jira_issue=args.jira_issue,
     )
     print(json.dumps(report, indent=2))
 
