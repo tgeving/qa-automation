@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SuitePlacementPlan",
+  "type": "object",
+  "required": [
+    "project",
+    "app_repo",
+    "app_pr_number",
+    "conventions_loaded",
+    "suite_inventory_path",
+    "decisions"
+  ],
+  "properties": {
+    "project": { "type": "string" },
+    "app_repo": { "type": "string" },
+    "app_pr_number": { "type": "integer" },
+    "conventions_loaded": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "suite_inventory_path": { "type": "string" },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "ac_id",
+          "layer",
+          "action",
+          "target_file",
+          "rationale"
+        ],
+        "properties": {
+          "ac_id": { "type": "string" },
+          "layer": { "type": "string", "enum": ["backend", "frontend"] },
+          "action": {
+            "type": "string",
+            "enum": [
+              "update_existing_test",
+              "append_to_existing_file",
+              "create_new_file"
+            ]
+          },
+          "target_file": { "type": "string" },
+          "target_container": { "type": ["string", "null"] },
+          "target_test_name": { "type": ["string", "null"] },
+          "recommended_lib_helper": { "type": ["string", "null"] },
+          "reusable_imports_or_fixtures": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "rationale": { "type": "string" }
+        }
+      }
+    }
+  }
+}
