@@ -1,0 +1,109 @@
+name: Multi-Project QA Automation Suite
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  repository_dispatch:
+    types: [app-pr-event]
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Canonical project key (jobtracker | holiday_inventory)"
+        required: true
+        default: "jobtracker"
+        type: choice
+        options:
+          - jobtracker
+          - holiday_inventory
+      app_repo:
+        description: "Triggering app repository slug (e.g., tgeving/jobtracker-backend)"
+        required: false
+        default: ""
+      app_pr_number:
+        description: "Triggering App PR number"
+        required: false
+        default: "0"
+      open_pr:
+        description: "Open an AI-Generated QA PR when new/updated tests are generated"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  qa-orchestration:
+    runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+      QA_AUTOMATION_REPO: ${{ github.repository }}
+
+    steps:
+      - name: Checkout qa-automation
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Set up Node.js & Playwright
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Node dependencies
+        run: |
+          npm ci || npm install
+          npx playwright install --with-deps chromium
+
+      - name: Resolve Trigger Metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
+            echo "project=${{ github.event.client_payload.project }}" >> $GITHUB_OUTPUT
+            echo "app_repo=${{ github.event.client_payload.app_repo }}" >> $GITHUB_OUTPUT
+            echo "app_pr=${{ github.event.client_payload.app_pr_number }}" >> $GITHUB_OUTPUT
+            echo "open_pr=${{ github.event.client_payload.open_pr }}" >> $GITHUB_OUTPUT
+          else
+            echo "project=${{ inputs.project || 'jobtracker' }}" >> $GITHUB_OUTPUT
+            echo "app_repo=${{ inputs.app_repo }}" >> $GITHUB_OUTPUT
+            echo "app_pr=${{ inputs.app_pr_number || '0' }}" >> $GITHUB_OUTPUT
+            echo "open_pr=${{ inputs.open_pr || 'false' }}" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Run QA Master Orchestrator
+        run: |
+          ARGS="--project ${{ steps.meta.outputs.project }}"
+          if [ -n "${{ steps.meta.outputs.app_repo }}" ]; then
+            ARGS="$ARGS --repo ${{ steps.meta.outputs.app_repo }}"
+          fi
+          if [ "${{ steps.meta.outputs.app_pr }}" != "0" ]; then
+            ARGS="$ARGS --app-pr ${{ steps.meta.outputs.app_pr }}"
+          fi
+          if [ "${{ steps.meta.outputs.open_pr }}" == "true" ]; then
+            ARGS="$ARGS --open-pr"
+          fi
+          python agents/qa_master.py $ARGS
+
+      - name: Upload QA Artifacts & Living Test Plan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-artifacts-${{ steps.meta.outputs.project }}
+          path: artifacts/
+          if-no-files-found: warn
