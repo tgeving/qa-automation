@@ -11,23 +11,55 @@ To keep application changes clearly separated from automated test authoring, the
 | **App PR** *(Input)* | Feature or bugfix PR opened/merged in an application repository that triggers QA triage and regression checks. | `tgeving/jobtracker-backend`<br/>`tgeving/jobtracker-frontend`<br/>`tgeving/holiday_inventory` | `app_repo`, `app_pr_number`<br/>CLI: `--app-pr <N>` (`--pr <N>` alias) |
 | **AI-Generated QA PR** *(Output)* | Automated test-authoring PR opened by the QA Agent pipeline for human review before merging into `main`. | `tgeving/qa-automation` | • **Branch:** `ai-qa/<project>/app-pr-<N>`<br/>• **PR Title:** `[AI-Generated QA][<project>] Tests for <app_repo> App PR #<N>`<br/>• **Labels:** `ai-generated-qa`, `needs-human-review` |
 
+## Complete Multi-Agent Architecture & Data Flow
+
 ```mermaid
-flowchart LR
+flowchart TB
+    subgraph Upstream ["0. Upstream Requirements"]
+        PRD["Feature PRD / Spec"] --> PRDAgent["PRD Agent<br/>agents/prd_agent.py"]
+        PRDAgent --> PRDReport["artifacts/prd_gap_report.md<br/>(Validates against prd_template.md)"]
+    end
+
     subgraph AppRepo ["1. App Repo (jobtracker / holiday_inventory)"]
-        AppPR["App PR #N"] --> RunExisting["CI runs existing suites on<br/>qa-automation@main"]
-        AppPR --> DevAgents["Master / BE / FE Dev Agents<br/>extract Acceptance Criteria"]
+        AppPR["App PR #N or Local Diff"] --> ExistingCI["CI Regression Check<br/>Runs existing tests on qa-automation@main"]
+        AppPR --> MasterDev["Master Dev Agent<br/>agents/master_dev_agent.py<br/>+ project_context.py"]
+        MasterDev --> BEDev["BE Dev Agent<br/>agents/be_dev_agent.py<br/>(FastAPI /openapi.json + DB/API diffs)"]
+        MasterDev --> FEDev["FE Dev Agent<br/>agents/fe_dev_agent.py<br/>(React / Vite / TS UI diffs)"]
+        BEDev --> DevHandoff["Dev Handoff Contract<br/>artifacts/&lt;project&gt;/dev_handoff.json<br/>+ dev_handoff_summary.md"]
+        FEDev --> DevHandoff
     end
 
     subgraph QARepo ["2. QA Repo (tgeving/qa-automation)"]
-        DevAgents --> Handoff["Dev Handoff<br/>artifacts/&lt;project&gt;/dev_handoff.json"]
-        Handoff --> QAArch["QA Architect Agent<br/>agents/qa_architect.py<br/>(Indexes existing suites & CONVENTIONS.md)"]
-        QAArch --> Plan["Suite Placement Plan<br/>update_existing_test | append_to_existing_file | create_new_file"]
-        Plan --> QAAgent["QA Agent & Subagents<br/>tests/&lt;project&gt;/api, e2e & lib/"]
-        QAAgent --> AIQAPR["AI-Generated QA PR<br/>branch: ai-qa/&lt;project&gt;/app-pr-N<br/>label: ai-generated-qa"]
-        AIQAPR --> Merge["Human Review & Merge to main"]
+        DevHandoff --> QAArch["QA Architect Agent<br/>agents/qa_architect.py<br/>(AST-indexes api/, e2e/, lib/ &amp; CONVENTIONS.md)"]
+        QAArch --> Inventory["artifacts/&lt;project&gt;/suite_inventory.json"]
+        QAArch --> PlacementPlan["Suite Placement Plan<br/>artifacts/&lt;project&gt;/suite_placement_plan.json<br/>(update_existing | append | create_new_file)"]
+
+        PlacementPlan --> QAAgent["QA Agent<br/>agents/qa_agent.py"]
+        QAAgent --> BESub["BE Test Sub-Agent<br/>tests/&lt;project&gt;/api/*.py"]
+        QAAgent --> FESub["FE Test Sub-Agent<br/>tests/&lt;project&gt;/e2e/*.spec.ts"]
+        QAAgent --> ManualSub["Manual Test Sub-Agent<br/>Exploratory / Non-Automatable Checklist"]
+
+        BESub --> AIQAPR["AI-Generated QA PR<br/>branch: ai-qa/&lt;project&gt;/app-pr-N<br/>title: [AI-Generated QA][&lt;project&gt;] ...<br/>labels: ai-generated-qa, needs-human-review"]
+        FESub --> AIQAPR
+        ManualSub --> TriageReport["artifacts/&lt;project&gt;/qa_triage_report.json"]
+
+        AIQAPR --> HumanMerge["Human Review &amp; Merge to main"]
     end
 
-    Merge -.-> RunExisting
+    subgraph Orchestration ["3. QA Master Execution & Failure Triage (agents/qa_master.py)"]
+        QAMaster["QA Master Orchestrator"] --> RunPytest["pytest tests/&lt;project&gt;/api -v"]
+        QAMaster --> RunPW["npx playwright test tests/&lt;project&gt;/e2e"]
+        RunPytest --> Classify{"Failure Classification"}
+        RunPW --> Classify
+        Classify -->|All Pass| Passed["PASSED"]
+        Classify -->|Locator / Selector / Schema Drift| Drift["TEST_DRIFT_SELF_HEAL_CANDIDATE"]
+        Classify -->|App Regression / 500 Error| Defect["APP_DEFECT_RELEASE_BLOCKED"]
+        Classify --> MasterReport["artifacts/&lt;project&gt;/qa_master_report.json"]
+    end
+
+    PRDReport -.-> AppPR
+    HumanMerge -.-> ExistingCI
+    QAAgent --> QAMaster
 ```
 
 ## Requirements & Prerequisites
@@ -46,7 +78,7 @@ flowchart LR
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/tgeving/qa-automation.git
+git clone [https://github.com/tgeving/qa-automation.git](https://github.com/tgeving/qa-automation.git)
 cd qa-automation
 
 # 2. (Recommended) Create and activate a Python virtual environment
@@ -105,22 +137,27 @@ Each supported application has a canonical project key, repository mapping, doma
 | **Master Dev Agent** | `agents/master_dev_agent.py` | Inspects App PRs or local commits, dispatches diffs to BE/FE Dev Agents, and emits `artifacts/<project>/dev_handoff.json`. |
 | **BE & FE Dev Agents** | `agents/be_dev_agent.py`<br/>`agents/fe_dev_agent.py` | Analyze FastAPI `/openapi.json` + backend diffs and React/TypeScript diffs to emit JSON Acceptance Criteria. |
 | **QA Architect Agent** | `agents/qa_architect.py` | **Suite Knowledge Holder:** AST-indexes `tests/<project>/api/`, `e2e/`, and `lib/`, enforces `agents/CONVENTIONS.md`, and emits `suite_placement_plan.json` (`update_existing_test`, `append_to_existing_file`, or `create_new_file`). |
-| **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Applies the QA Architect placement plan to Pytest, Playwright, and shared `lib/` helpers, then opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
-| **QA Master** | `agents/qa_master.py` | End-to-end orchestrator executing the pipeline, running project-scoped regression suites, and classifying failures (`TEST_DRIFT_SELF_HEAL_CANDIDATE` vs. app defects). |
+| **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Dispatches backend, frontend, and manual ACs to `be_test_subagent.py`, `fe_test_subagent.py`, and `manual_test_subagent.py`, then opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
+| **QA Master** | `agents/qa_master.py` | End-to-end orchestrator executing the pipeline, running project-scoped regression suites, and classifying failures (`PASSED`, `TEST_DRIFT_SELF_HEAL_CANDIDATE`, or `APP_DEFECT_RELEASE_BLOCKED`). |
 
 ## Usage Examples
 
-### 1. Run the QA Architect Standalone (Inspect Suite Inventory & Placement Plan)
+### 1. Validate an Upstream PRD (`PRD Agent`)
+```bash
+python agents/prd_agent.py --prd path/to/feature_prd.md
+```
+
+### 2. Run the QA Architect Standalone (Inspect Suite Inventory & Placement Plan)
 ```bash
 python agents/qa_architect.py --project jobtracker
 python agents/qa_architect.py --project holiday_inventory
 ```
 *Outputs:* `artifacts/<project>/suite_inventory.json` and `artifacts/<project>/suite_placement_plan.json`.
 
-### 2. Run the Full End-to-End Pipeline (`QA Master`)
+### 3. Run the Full End-to-End Pipeline (`QA Master`)
 ```bash
-# Local diff mode (defaults to jobtracker)
-python agents/qa_master.py
+# Local sibling repo diff mode + run regression suites
+python agents/qa_master.py --project jobtracker --run-tests
 
 # Triage a specific App PR in jobtracker-backend and run regression suites
 python agents/qa_master.py --repo tgeving/jobtracker-backend --app-pr 12 --run-tests
@@ -129,7 +166,7 @@ python agents/qa_master.py --repo tgeving/jobtracker-backend --app-pr 12 --run-t
 python agents/qa_master.py --repo tgeving/holiday_inventory --project holiday_inventory --app-pr 4 --run-tests --open-pr
 ```
 
-### 3. Run Project-Scoped Test Suites Directly
+### 4. Run Project-Scoped Test Suites Directly
 ```bash
 # JobTracker suites
 pytest tests/jobtracker/api -v
