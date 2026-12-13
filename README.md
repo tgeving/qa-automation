@@ -48,7 +48,7 @@ flowchart TB
         AIQAPR --> HumanMerge["Human Review &amp; Merge to main"]
     end
 
-    subgraph Orchestration ["3. QA Master Governance, CI Execution & Self-Heal (agents/qa_master.py)"]
+    subgraph Orchestration ["3. QA Master Governance, CI Execution, Self-Heal & Alerting (agents/qa_master.py)"]
         QAMaster["QA Master Orchestrator"] --> ConvGate["Convention Audit Gate<br/>(Blocks .nth(), XPath, bad naming)"]
         ConvGate --> RunPytest["pytest tests/&lt;project&gt;/api -v"]
         ConvGate --> RunPW["npx playwright test tests/&lt;project&gt;/e2e"]
@@ -57,13 +57,16 @@ flowchart TB
         Classify -->|All Pass| Passed["PASSED"]
         Classify -->|Locator / Schema Drift| SelfHeal["Self-Heal Pass via QA Agent<br/>&amp; Automatic Suite Rerun"]
         SelfHeal --> Classify
-        Classify -->|App Regression / 500 Error| Defect["APP_DEFECT_RELEASE_BLOCKED"]
-        Classify --> Tracker["Issue Tracker Sync<br/>agents/issue_tracker.py<br/>(Jira API + tracking_tickets.json)"]
+        Classify -->|App Regression / Unhealed Failure| Defect["APP_DEFECT_RELEASE_BLOCKED"]
+        Defect --> Notifier["Failure Notifier &amp; Escalator<br/>agents/notifier.py<br/>• Opens App Repo Defect Issue<br/>• Comments on App PR #N<br/>• Sends Slack/Discord Webhook<br/>• Writes artifacts/&lt;project&gt;/alerts.json"]
+        Passed --> Tracker["Issue Tracker Sync<br/>agents/issue_tracker.py<br/>(Jira API + tracking_tickets.json)"]
+        Notifier --> Tracker
         Tracker --> MasterReport["artifacts/&lt;project&gt;/qa_master_report.json"]
     end
 
     PRDReport -.-> AppPR
     HumanMerge -.-> ExistingCI
+    Notifier -.->|Notifies Dev Team| AppPR
     QAAgent --> QAMaster
 ```
 
@@ -108,7 +111,8 @@ Set the following environment variables locally (in your shell or CI secrets) de
 
 | Variable | Required? | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `GITHUB_TOKEN` | Required for `--open-pr` & private repo API calls | None | Authenticates GitHub REST API calls to fetch App PR diffs and open/label **AI-Generated QA PRs**. |
+| `GITHUB_TOKEN` | Required for `--open-pr`, failure Defect Issues, & PR alerts | None | Authenticates GitHub REST API calls to fetch App PR diffs, open **AI-Generated QA PRs**, open **Release-Blocked Defect Issues**, and comment on failing **App PRs**. |
+| `ALERT_WEBHOOK_URL` | Optional (for Slack/Discord/Teams alerts) | None | Incoming webhook URL notified immediately whenever API or E2E suites fail. |
 | `QA_AUTOMATION_REPO` | Optional | `tgeving/qa-automation` | Target repository where `qa_agent.py` opens AI-Generated QA PRs. |
 | `API_BASE_URL` | Optional (for API tests) | `http://localhost:8000` | Base URL used by Pytest API suites and BE Dev Agent OpenAPI schema inspection. |
 | `UI_BASE_URL` | Optional (for E2E tests) | `http://localhost:5173` | Base URL used by Playwright E2E specs (`playwright.config.ts`). |
@@ -120,6 +124,7 @@ Set the following environment variables locally (in your shell or CI secrets) de
 **Example (Windows PowerShell):**
 ```powershell
 $env:GITHUB_TOKEN = "ghp_your_token_here"
+$env:ALERT_WEBHOOK_URL = "[https://hooks.slack.com/services/](https://hooks.slack.com/services/)..."
 $env:API_BASE_URL = "http://localhost:8000"
 $env:UI_BASE_URL = "http://localhost:5173"
 ```
@@ -147,8 +152,9 @@ Each supported application has a canonical project key, repository mapping, doma
 | **BE & FE Dev Agents** | `agents/be_dev_agent.py`<br/>`agents/fe_dev_agent.py` | Analyze FastAPI `/openapi.json` + backend diffs and React/TypeScript diffs to emit JSON Acceptance Criteria. |
 | **QA Architect Agent** | `agents/qa_architect.py` | **Suite Knowledge Holder:** AST-indexes `tests/<project>/api/`, `e2e/`, and `lib/`, enforces `agents/CONVENTIONS.md`, and emits `suite_placement_plan.json` (`update_existing_test`, `append_to_existing_file`, or `create_new_file`). |
 | **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Selects `TARGETED_PR_SMOKE` vs. `FULL_REGRESSION`, dispatches ACs to BE/FE/Manual subagents, updates `artifacts/<project>/TEST_PLAN.md` (from `test_plan_template.md`), and opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
-| **Issue Tracker Sync** | `agents/issue_tracker.py` | Logs all orchestration events and PR links to Jira (when configured) and `artifacts/<project>/tracking_tickets.json`. |
-| **QA Master** | `agents/qa_master.py` | Top-level orchestrator enforcing `CONVENTIONS.md`, running project-scoped regression suites, triggering closed-loop self-healing + suite reruns on test drift, and syncing tracking records. |
+| **Failure Notifier** | `agents/notifier.py` | On API or E2E failure, opens a `release-blocked` Defect Issue in the App Repo, comments on the triggering App PR, sends a Slack/Discord webhook alert, and logs to `artifacts/<project>/alerts.json`. |
+| **Issue Tracker Sync** | `agents/issue_tracker.py` | Logs all orchestration events, defect URLs, and QA PR links to Jira (when configured) and `artifacts/<project>/tracking_tickets.json`. |
+| **QA Master** | `agents/qa_master.py` | Top-level orchestrator enforcing `CONVENTIONS.md`, running project-scoped regression suites, triggering closed-loop self-healing + suite reruns on test drift, escalating failures via `notifier.py`, and syncing tracking records. |
 
 ## Usage Examples
 
@@ -172,7 +178,7 @@ python agents/qa_master.py --project jobtracker --run-tests
 # Triage a specific App PR in jobtracker-backend and log to Jira
 python agents/qa_master.py --repo tgeving/jobtracker-backend --app-pr 12 --jira-issue JT-42 --run-tests
 
-# Full CI automation mode: triage App PR, validate conventions, run tests, and open an AI-Generated QA PR
+# Full CI automation mode: triage App PR, validate conventions, run tests, notify on failure, and open an AI-Generated QA PR
 python agents/qa_master.py --repo tgeving/holiday_inventory --project holiday_inventory --app-pr 4 --run-tests --open-pr
 ```
 
@@ -196,6 +202,7 @@ qa-automation/
 ├── agents/
 │   ├── CONVENTIONS.md                      # Cross-repo locator, API, and AI-Generated QA PR conventions
 │   ├── issue_tracker.py                    # Jira REST API & local tracking_tickets.json audit logger
+│   ├── notifier.py                         # GitHub Defect Issue, App PR comment, Webhook & alerts.json escalator
 │   ├── project_context.py                  # Project resolver & markdown context loader
 │   ├── prd_agent.py                        # Upstream PRD & KBA requirements auditor
 │   ├── master_dev_agent.py                 # App PR tracker & Ready-for-Testing formatter
@@ -203,7 +210,7 @@ qa-automation/
 │   ├── fe_dev_agent.py                     # React/Vite/TypeScript domain diff analyzer
 │   ├── qa_architect.py                     # Suite AST indexer, conventions holder & placement router
 │   ├── qa_agent.py                         # Placement executor, TEST_PLAN.md updater & AI-Generated QA PR creator
-│   ├── qa_master.py                        # Top-level orchestrator, convention gate & self-heal rerun loop
+│   ├── qa_master.py                        # Top-level orchestrator, convention gate, self-heal rerun & notifier
 │   ├── knowledge_base/
 │   │   └── README.md                       # Domain Knowledge Base Articles (KBAs) consulted by PRD Agent
 │   ├── projects/
@@ -231,5 +238,5 @@ qa-automation/
 │       ├── api/                            # Pytest suites for holiday_inventory backend
 │       ├── e2e/                            # Playwright specs for holiday_inventory UI
 │       └── lib/                            # Shared fixtures & helpers for holiday_inventory
-└── artifacts/                              # Project-scoped handoffs, inventories, TEST_PLAN.md & tracking logs
+└── artifacts/                              # Project-scoped handoffs, inventories, TEST_PLAN.md, alerts & tracking logs
 ```
