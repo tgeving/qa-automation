@@ -4,14 +4,27 @@ Supports:
   - update_existing_test
   - append_to_existing_file
   - create_new_file (plus optional tests/<project>/lib/uiHelpers.ts)
+
+Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
+strictly enforcing agents/CONVENTIONS.md (no .nth(), no XPath, user-facing locators).
 """
 from __future__ import annotations
 
+import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+AGENTS_DIR = Path(__file__).resolve().parents[1]
+if str(AGENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENTS_DIR))
+
+from llm_client import generate_code_with_gemini
+from project_context import load_project_context
+
+ROOT = AGENTS_DIR.parent
+CONVENTIONS_PATH = AGENTS_DIR / "CONVENTIONS.md"
 
 
 def _ensure_ui_lib(helper_rel_path: str | None) -> str | None:
@@ -28,6 +41,58 @@ def _ensure_ui_lib(helper_rel_path: str | None) -> str | None:
             encoding="utf-8",
         )
     return helper_rel_path
+
+
+def _indent_block(code: str, spaces: int = 2) -> str:
+    prefix = " " * spaces
+    return "\n".join(f"{prefix}{line}" if line.strip() else "" for line in code.splitlines())
+
+
+def _synthesize_playwright_test(
+    project: str,
+    app_pr_number: int,
+    ac: dict[str, Any],
+    title: str,
+    existing_code: str = "",
+) -> str:
+    domain_context = load_project_context(project)
+    conventions = CONVENTIONS_PATH.read_text(encoding="utf-8") if CONVENTIONS_PATH.exists() else ""
+    test_label = f"[AI-Generated QA — App PR #{app_pr_number}] {title}"
+
+    system_prompt = (
+        "You are a Principal QA Automation Engineer writing Playwright TypeScript tests. "
+        "Output ONLY a single `test('...', async ({ page }) => { ... });` block (no markdown fences, no imports, no prose). "
+        "STRICT RULES:\n"
+        "1. NEVER use positional .nth() selectors or XPath selectors.\n"
+        "2. Prefer semantic locators: getByRole, getByLabel, getByPlaceholder, getByText, or filter({ hasText }).\n"
+        "3. Clean up any test data created during the test."
+    )
+    user_prompt = (
+        f"Project: {project}\n"
+        f"App PR #: {app_pr_number}\n"
+        f"Required Test Title: {test_label}\n"
+        f"Acceptance Criterion JSON:\n{json.dumps(ac, indent=2)}\n\n"
+        f"Conventions:\n{conventions[:1500]}\n\n"
+        f"Project Domain Context:\n{domain_context[:2000]}\n\n"
+        f"Existing Spec File Context:\n{existing_code[:1500]}\n\n"
+        f"Write the complete `test('{test_label}', async ({{ page }}) => {{ ... }});` block."
+    )
+
+    generated = generate_code_with_gemini(system_prompt, user_prompt)
+    if (
+        generated
+        and "test(" in generated
+        and not re.search(r"\.nth\(\d+\)", generated)
+        and not re.search(r"""locator\(\s*['"`]//""", generated)
+    ):
+        return "\n" + _indent_block(generated.strip(), 2) + "\n"
+
+    return (
+        f"\n  test('{test_label}', async ({{ page }}) => {{\n"
+        "    await page.goto('/');\n"
+        "    await expect(page.locator('body')).toBeVisible();\n"
+        "  });\n"
+    )
 
 
 def apply_fe_placement(
@@ -53,9 +118,6 @@ def apply_fe_placement(
         existing_name = decision.get("target_test_name") or ""
         marker = f"// [AI-Generated QA Update — App PR #{app_pr_number}]: {title}"
         if existing_name and existing_name in content and marker not in content:
-            content = content.replace(existing_name, f"{existing_name}');\n    // {marker}\n  // ('", 1)
-            # Clean insertion right inside the matched test callback
-            content = target_path.read_text(encoding="utf-8")
             pattern = re.compile(rf"(test\(\s*['\"`]{re.escape(existing_name)}['\"`]\s*,\s*async\s*\([^\)]*\)\s*=>\s*\{{)")
             content = pattern.sub(rf"\1\n    {marker}", content, count=1)
             target_path.write_text(content, encoding="utf-8")
@@ -64,11 +126,12 @@ def apply_fe_placement(
 
     if action == "append_to_existing_file" and target_path.exists():
         content = target_path.read_text(encoding="utf-8")
-        new_test_block = (
-            f"\n  test('[AI-Generated QA — App PR #{app_pr_number}] {title}', async ({{ page }}) => {{\n"
-            "    await page.goto('/');\n"
-            "    await expect(page.locator('body')).toBeVisible();\n"
-            "  });\n"
+        new_test_block = _synthesize_playwright_test(
+            project=project,
+            app_pr_number=app_pr_number,
+            ac=ac,
+            title=title,
+            existing_code=content,
         )
         last_close = content.rfind("});")
         if last_close != -1:
@@ -81,13 +144,16 @@ def apply_fe_placement(
 
     # create_new_file
     suite_name = decision.get("target_container") or f"{project} App PR #{app_pr_number} Suite"
+    new_test_block = _synthesize_playwright_test(
+        project=project,
+        app_pr_number=app_pr_number,
+        ac=ac,
+        title=title,
+    )
     spec_code = (
         "import { test, expect } from '@playwright/test';\n\n"
         f"test.describe('{suite_name}', () => {{\n"
-        f"  test('[AI-Generated QA — App PR #{app_pr_number}] {title}', async ({{ page }}) => {{\n"
-        "    await page.goto('/');\n"
-        "    await expect(page.locator('body')).toBeVisible();\n"
-        "  });\n"
+        f"{new_test_block}"
         "});\n"
     )
     target_path.write_text(spec_code, encoding="utf-8")

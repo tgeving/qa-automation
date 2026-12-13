@@ -4,14 +4,26 @@ Supports:
   - update_existing_test
   - append_to_existing_file
   - create_new_file (plus optional tests/<project>/lib/api_helpers.py)
+
+Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
+falling back cleanly to deterministic Pytest scaffolds when unconfigured or offline.
 """
 from __future__ import annotations
 
+import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(__file__).resolve().parents[2]
+AGENTS_DIR = Path(__file__).resolve().parents[1]
+if str(AGENTS_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENTS_DIR))
+
+from llm_client import generate_code_with_gemini
+from project_context import load_project_context
+
+ROOT = AGENTS_DIR.parent
 
 
 def _safe_test_name(ac: dict[str, Any], app_pr_number: int) -> str:
@@ -38,6 +50,45 @@ def _ensure_lib_helper(helper_rel_path: str | None) -> str | None:
             encoding="utf-8",
         )
     return helper_rel_path
+
+
+def _indent_block(code: str, spaces: int) -> str:
+    prefix = " " * spaces
+    return "\n".join(f"{prefix}{line}" if line.strip() else "" for line in code.splitlines())
+
+
+def _synthesize_pytest_function(
+    project: str,
+    app_pr_number: int,
+    ac: dict[str, Any],
+    test_name: str,
+    description: str,
+    in_class: bool,
+    existing_code: str = "",
+) -> str | None:
+    domain_context = load_project_context(project)
+    sig_hint = f"def {test_name}(self):" if in_class else f"def {test_name}():"
+    system_prompt = (
+        "You are a Senior Staff SDET writing Pytest API tests in Python. "
+        "Output ONLY valid Python code for a single test function (no markdown fences, no prose, no class wrapper). "
+        f"The function signature MUST start with `{sig_hint}` at column 0 (unindented). "
+        "Use `requests` against `os.getenv('API_BASE_URL', 'http://localhost:8000').rstrip('/')` "
+        "(or existing helpers visible in the file snippet). Clean up any records created during POST/PUT tests."
+    )
+    user_prompt = (
+        f"Project: {project}\n"
+        f"App PR #: {app_pr_number}\n"
+        f"Test Name: {test_name}\n"
+        f"Description: {description}\n"
+        f"Acceptance Criterion JSON:\n{json.dumps(ac, indent=2)}\n\n"
+        f"Project Domain Context:\n{domain_context[:2500]}\n\n"
+        f"Existing File Context:\n{existing_code[:1500]}\n\n"
+        f"Write the complete `{sig_hint}` function verifying status codes and response payload assertions."
+    )
+    generated = generate_code_with_gemini(system_prompt, user_prompt)
+    if not generated or f"def {test_name}" not in generated:
+        return None
+    return generated.strip()
 
 
 def apply_be_placement(
@@ -72,37 +123,70 @@ def apply_be_placement(
     if action == "append_to_existing_file" and target_path.exists():
         content = target_path.read_text(encoding="utf-8")
         container = decision.get("target_container")
-        if container and f"class {container}" in content:
-            method_block = (
-                f"\n    def {test_name}(self):\n"
-                f'        """[AI-Generated QA — App PR #{app_pr_number}] {description}"""\n'
-                f"        # TODO: Implement assertions reusing existing class client/helpers\n"
-                f"        assert True\n"
-            )
+        in_class = bool(container and f"class {container}" in content)
+        llm_fn = _synthesize_pytest_function(
+            project=project,
+            app_pr_number=app_pr_number,
+            ac=ac,
+            test_name=test_name,
+            description=description,
+            in_class=in_class,
+            existing_code=content,
+        )
+
+        if in_class:
+            if llm_fn:
+                method_block = "\n" + _indent_block(llm_fn, 4) + "\n"
+            else:
+                method_block = (
+                    f"\n    def {test_name}(self):\n"
+                    f'        """[AI-Generated QA — App PR #{app_pr_number}] {description}"""\n'
+                    f"        # TODO: Implement assertions reusing existing class client/helpers\n"
+                    f"        assert True\n"
+                )
             content = content.rstrip() + "\n" + method_block
         else:
-            func_block = (
-                f"\n\ndef {test_name}():\n"
-                f'    """[AI-Generated QA — App PR #{app_pr_number}] {description}"""\n'
-                f"    assert True\n"
-            )
+            if llm_fn:
+                func_block = "\n\n" + llm_fn + "\n"
+            else:
+                func_block = (
+                    f"\n\ndef {test_name}():\n"
+                    f'    """[AI-Generated QA — App PR #{app_pr_number}] {description}"""\n'
+                    f"    assert True\n"
+                )
             content = content.rstrip() + "\n" + func_block
+
         target_path.write_text(content, encoding="utf-8")
         touched_files.append(target_rel)
         return touched_files
 
     # create_new_file
     container = decision.get("target_container") or "TestGeneratedApi"
+    llm_fn = _synthesize_pytest_function(
+        project=project,
+        app_pr_number=app_pr_number,
+        ac=ac,
+        test_name=test_name,
+        description=description,
+        in_class=True,
+    )
+    if llm_fn:
+        method_body = _indent_block(llm_fn, 4)
+    else:
+        method_body = (
+            f"    def {test_name}(self):\n"
+            f'        """{description}"""\n'
+            "        response = requests.get(f'{BASE_URL}/openapi.json', timeout=10)\n"
+            "        assert response.status_code == 200"
+        )
+
     module_code = (
         f'"""AI-Generated QA API Suite for {project} (App PR #{app_pr_number})."""\n'
         "import os\n"
         "import requests\n\n"
         "BASE_URL = os.getenv('API_BASE_URL', 'http://localhost:8000').rstrip('/')\n\n\n"
         f"class {container}:\n"
-        f"    def {test_name}(self):\n"
-        f'        """{description}"""\n'
-        "        response = requests.get(f'{BASE_URL}/openapi.json', timeout=10)\n"
-        "        assert response.status_code == 200\n"
+        f"{method_body}\n"
     )
     target_path.write_text(module_code, encoding="utf-8")
     touched_files.append(target_rel)
