@@ -1,7 +1,7 @@
 """
 QA Master Orchestrator — Coordinates Master Dev Agent, QA Architect, QA Agent,
 convention validation, project-scoped regression test runs, closed-loop
-test-drift self-healing + suite rerun, and tracking-tool documentation.
+test-drift self-healing + suite rerun, failure alerting, and tracking-tool documentation.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from issue_tracker import sync_tracking_event
+from notifier import notify_on_failure
 from project_context import resolve_project
 from qa_agent import run_qa_agent
 from qa_architect import run_qa_architect
@@ -204,6 +205,15 @@ def run_qa_master(
     else:
         classification = "TESTS_NOT_RUN"
 
+    # Active failure notification & defect escalation (GitHub Defect Issue + App PR Comment + Webhook + alerts.json)
+    alert_result = notify_on_failure(
+        project=project,
+        app_repo=app_repo,
+        app_pr_number=app_pr_number,
+        classification=classification,
+        suite_results=suite_results,
+    )
+
     tracking_record = sync_tracking_event(
         project=project,
         app_repo=app_repo,
@@ -214,6 +224,8 @@ def run_qa_master(
             "placement_decisions_count": len(placement_plan.get("decisions", [])),
             "conventions_passed": convention_audit["passed"],
             "self_heal_attempted": self_heal_attempted,
+            "alert_triggered": alert_result.get("triggered", False),
+            "defect_issue_url": alert_result.get("github", {}).get("defect_issue_url"),
             "ai_generated_qa_pr": qa_agent_result.get("ai_generated_qa_pr", {}),
         },
         jira_issue_key=jira_issue,
@@ -230,6 +242,7 @@ def run_qa_master(
         "touched_test_files": qa_agent_result.get("touched_test_files", []),
         "ai_generated_qa_pr": qa_agent_result.get("ai_generated_qa_pr", {}),
         "self_heal_attempted": self_heal_attempted,
+        "failure_notification": alert_result,
         "tracking_record": tracking_record,
         "test_execution": {
             "executed": run_tests,
