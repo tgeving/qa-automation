@@ -1,4 +1,8 @@
 name: Multi-Project QA Automation Suite
+run-name: >-
+  ${{ github.event_name == 'repository_dispatch' &&
+      format('[{0}] {1} PR #{2}', github.event.client_payload.project, github.event.client_payload.app_repo, github.event.client_payload.app_pr_number) ||
+      github.event.head_commit.message || github.workflow }}
 
 on:
   push:
@@ -75,16 +79,22 @@ jobs:
         id: meta
         run: |
           if [ "${{ github.event_name }}" == "repository_dispatch" ]; then
-            echo "project=${{ github.event.client_payload.project }}" >> $GITHUB_OUTPUT
-            echo "app_repo=${{ github.event.client_payload.app_repo }}" >> $GITHUB_OUTPUT
-            echo "app_pr=${{ github.event.client_payload.app_pr_number }}" >> $GITHUB_OUTPUT
-            echo "open_pr=${{ github.event.client_payload.open_pr }}" >> $GITHUB_OUTPUT
+            APP_REPO="${{ github.event.client_payload.app_repo }}"
+            APP_PR="${{ github.event.client_payload.app_pr_number }}"
+            PROJECT="${{ github.event.client_payload.project }}"
+            OPEN_PR="${{ github.event.client_payload.open_pr }}"
           else
-            echo "project=${{ inputs.project || 'jobtracker' }}" >> $GITHUB_OUTPUT
-            echo "app_repo=${{ inputs.app_repo }}" >> $GITHUB_OUTPUT
-            echo "app_pr=${{ inputs.app_pr_number || '0' }}" >> $GITHUB_OUTPUT
-            echo "open_pr=${{ inputs.open_pr || 'false' }}" >> $GITHUB_OUTPUT
+            APP_REPO="${{ inputs.app_repo }}"
+            APP_PR="${{ inputs.app_pr_number || '0' }}"
+            PROJECT="${{ inputs.project || 'jobtracker' }}"
+            OPEN_PR="${{ inputs.open_pr || 'false' }}"
           fi
+          REPO_SHORT="${APP_REPO##*/}"
+          echo "project=$PROJECT" >> $GITHUB_OUTPUT
+          echo "app_repo=$APP_REPO" >> $GITHUB_OUTPUT
+          echo "repo_short=${REPO_SHORT:-manual}" >> $GITHUB_OUTPUT
+          echo "app_pr=$APP_PR" >> $GITHUB_OUTPUT
+          echo "open_pr=$OPEN_PR" >> $GITHUB_OUTPUT
 
       - name: Run QA Master Orchestrator
         run: |
@@ -104,6 +114,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qa-artifacts-${{ steps.meta.outputs.project }}
+          name: qa-artifacts-${{ steps.meta.outputs.project }}-${{ steps.meta.outputs.repo_short }}-pr${{ steps.meta.outputs.app_pr }}
           path: artifacts/
           if-no-files-found: warn
