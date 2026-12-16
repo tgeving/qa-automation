@@ -153,7 +153,7 @@ class TestItems:
         new_item_data = {
             "item_name": "Test Item",
             "sku": "TEST123",
-            "bin_no": 1
+            "bin_id": 1
         }
         created_item = items.post_item(new_item_data)
         assert items.status_code == codes.CREATED, f"Expected 201 Created, got {items.status_code}"
@@ -176,7 +176,7 @@ class TestItems:
         new_item_data = {
             "item_name": "Test Item for Update",
             "sku": "UPDATE123",
-            "bin_no": 1
+            "bin_id": 1
         }
         created_item = items.post_item(new_item_data)
         assert items.status_code == codes.CREATED, f"Expected 201 Created, got {items.status_code}"
