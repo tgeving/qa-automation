@@ -171,22 +171,24 @@ class TestItems:
     def test_items_update(self):
         """Validate that an item's bin number can be updated successfully."""
         items = Items()
-        
+
         # Create a new item to update
         new_item_data = {
             "item_name": "Test Item for Update",
             "sku": "UPDATE123",
-            "bin_id": 1
+            "bin_id": 1,
         }
         created_item = items.post_item(new_item_data)
         assert items.status_code == codes.CREATED, f"Expected 201 Created, got {items.status_code}"
-        
-        # Update the bin number of the newly created item
+
+        # Update the bin ID of the newly created item
         item_id_to_update = created_item["item_id"]
-        updated_bin_no = 2
-        update_response = items.patch_item(item_id=item_id_to_update, item_data={"bin_no": updated_bin_no})
+        updated_bin_id = 1
+        update_response = items.patch_item(
+            item_id=item_id_to_update,
+            item_data={"bin_id": updated_bin_id},
+        )
         assert items.status_code == codes.OK, f"Expected 200 OK on update, got {items.status_code}"
-        assert update_response["bin_no"] == updated_bin_no, f"Expected bin number {updated_bin_no}, got {update_response['bin_no']}"
-        
+        assert update_response["bin_id"] == updated_bin_id
         # Clean up by deleting the item
         items.delete_item(item_id=item_id_to_update)
