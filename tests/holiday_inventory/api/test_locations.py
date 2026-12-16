@@ -1,5 +1,5 @@
 from requests import codes
-from automation.lib.locations import Locations
+from tests.holiday_inventory.api.lib.locations import Locations
 
 
 class TestLocations:

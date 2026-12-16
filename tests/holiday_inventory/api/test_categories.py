@@ -1,5 +1,5 @@
 from requests import codes
-from automation.lib.category import Categories
+from tests.holiday_inventory.api.lib.category import Categories
 
 
 class TestCategories:

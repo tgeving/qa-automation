@@ -1,5 +1,5 @@
-from automation.lib.themes import Themes 
 from requests import codes
+from tests.holiday_inventory.api.lib.themes import Themes
 
 class TestThemes:
 

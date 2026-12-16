@@ -1,5 +1,5 @@
 from requests import codes
-from automation.lib.manufacturers import Manufacturers
+from tests.holiday_inventory.api.lib.manufacturers import Manufacturers
 
 
 class TestManufacturers:

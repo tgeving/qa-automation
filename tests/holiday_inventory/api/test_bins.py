@@ -1,6 +1,5 @@
 from requests import codes
-from automation.lib.bins import Bins
-
+from tests.holiday_inventory.api.lib.bins import Bins
 
 class TestBins:
 

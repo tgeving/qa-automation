@@ -1,5 +1,5 @@
-from automation.lib.items import Items
 from requests import codes
+from tests.holiday_inventory.api.lib.items import Items
 
 class TestItems:
 
