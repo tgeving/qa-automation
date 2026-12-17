@@ -6,7 +6,7 @@ Supports:
     or appends to the bottom if the target file already exists on disk)
 
 Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
-following the resource client + status codes pattern.
+falling back to a self-cleaning job/unemployment test using resource clients and status codes.
 """
 from __future__ import annotations
 
@@ -27,55 +27,70 @@ ROOT = AGENTS_DIR.parent
 CONVENTIONS_PATH = AGENTS_DIR / "CONVENTIONS.md"
 
 
-def _derive_behavior_slug(ac: dict[str, Any], app_pr_number: int) -> tuple[str, str]:
-    """Returns a descriptive (test_name, description) pair."""
+def _infer_resource(project: str, ac: dict[str, Any], decision: dict[str, Any]) -> str:
+    blob = " ".join(
+        str(v or "")
+        for v in (
+            decision.get("resource"),
+            decision.get("target_file"),
+            ac.get("title"),
+            ac.get("description"),
+            ac.get("endpoint"),
+        )
+    ).lower()
+
+    if project == "jobtracker":
+        if "scraper" in blob:
+            return "scraper"
+        if any(k in blob for k in ("job", "jobs", "/api/jobs", "unemployment", "move", "backend_changes", "verify")):
+            return "jobs"
+
+    if decision.get("resource") and decision["resource"] not in {"verify", "backend_changes"}:
+        return str(decision["resource"])
+
+    target_file = str(decision.get("target_file") or "")
+    match = re.search(r"/test_([a-z0-9_]+)\.py$", target_file)
+    if match and match.group(1) not in {"verify", "backend_changes"}:
+        return match.group(1)
+
+    return "jobs" if project == "jobtracker" else "api"
+
+
+def _derive_behavior_slug(resource: str, ac: dict[str, Any], app_pr_number: int) -> tuple[str, str]:
     blob = " ".join(
         str(ac.get(k) or "")
         for k in ("title", "description", "given", "when", "then", "endpoint")
     ).lower()
+
+    if resource == "jobs" and ("move" in blob or "target" in blob):
+        return (
+            f"test_{resource}_move_preserves_unemployment_flag",
+            "Moving a job across tables preserves updated unemployment boolean state",
+        )
+    if resource == "jobs" and ("update" in blob or "put" in blob or "patch" in blob):
+        return (
+            f"test_{resource}_update_persists_unemployment_flag",
+            "Updating a job persists the unemployment boolean value",
+        )
+    if resource == "jobs":
+        return (
+            f"test_{resource}_create_defaults_unemployment_to_false",
+            "Creating a job defaults unemployment to False and persists across reads",
+        )
+
     raw_title = str(ac.get("title") or ac.get("description") or "").strip()
     is_generic = not raw_title or bool(
         re.fullmatch(r"verify\s+backend\s+changes\s+in\s+pr\s*#?\d*", raw_title.lower())
     )
-
-    if "unemployment" in blob and ("move" in blob or "target" in blob):
-        return (
-            "test_jobs_move_preserves_unemployment",
-            "Validate that moving a job across tables preserves updated unemployment boolean state.",
-        )
-    if "unemployment" in blob and ("update" in blob or "put" in blob or "patch" in blob):
-        return (
-            "test_jobs_update_unemployment",
-            "Validate that updating a job persists the unemployment boolean value.",
-        )
-    if "unemployment" in blob or "job" in blob:
-        return (
-            "test_jobs_create_defaults_unemployment_false",
-            "Validate that creating a job defaults unemployment to False and persists across reads.",
-        )
-
     if not is_generic:
         slug = re.sub(r"[^a-z0-9]+", "_", raw_title.lower()).strip("_")[:55]
         test_name = slug if slug.startswith("test_") else f"test_{slug}"
-        return test_name or f"test_pr_{app_pr_number}_api", raw_title
+        return test_name or f"test_{resource}_pr_{app_pr_number}", raw_title
 
     return (
-        f"test_pr_{app_pr_number}_api_contract",
-        f"Validate API endpoint status codes and payload behavior for PR #{app_pr_number}.",
+        f"test_{resource}_pr_{app_pr_number}_contract",
+        f"Validate {resource} endpoint status codes and payload behavior for PR #{app_pr_number}",
     )
-
-
-def _infer_resource(project: str, ac: dict[str, Any], decision: dict[str, Any]) -> str:
-    if decision.get("resource"):
-        return str(decision["resource"])
-    target_file = str(decision.get("target_file") or "")
-    match = re.search(r"/test_([a-z0-9_]+)\.py$", target_file)
-    if match and match.group(1) != "backend_changes":
-        return match.group(1)
-    blob = " ".join(str(ac.get(k) or "") for k in ("title", "description", "endpoint")).lower()
-    if project == "jobtracker" and any(k in blob for k in ("/api/jobs", "unemployment", "move", "job")):
-        return "jobs"
-    return "api"
 
 
 def _client_class_name(resource: str) -> str:
@@ -84,7 +99,7 @@ def _client_class_name(resource: str) -> str:
 
 
 def _helper_rel_path(project: str, resource: str, helper_rel_path: str | None) -> str:
-    if helper_rel_path and "api_helpers.py" not in helper_rel_path:
+    if helper_rel_path and not any(bad in helper_rel_path for bad in ("api_helpers.py", "verify.py")):
         return helper_rel_path
     return f"tests/{project}/lib/{resource}.py"
 
@@ -196,7 +211,6 @@ def _indent_block(code: str, spaces: int) -> str:
 
 
 def _extract_def_body(generated: str, test_name: str, in_class: bool) -> str | None:
-    """Normalizes generated Python so it starts cleanly with `def <test_name>(...)` at col 0."""
     match = re.search(rf"(?m)^[ \t]*def {re.escape(test_name)}\s*\([^\)]*\)\s*:", generated)
     if not match:
         return None
@@ -222,18 +236,14 @@ def _extract_def_body(generated: str, test_name: str, in_class: bool) -> str | N
 def _fallback_pytest_function(
     project: str,
     resource: str,
-    ac: dict[str, Any],
     test_name: str,
     description: str,
     in_class: bool,
 ) -> str:
     self_arg = "self" if in_class else ""
     client_class = _client_class_name(resource)
-    ac_blob = json.dumps(ac).lower()
 
-    if project == "jobtracker" and resource == "jobs" and (
-        "unemployment" in ac_blob or "move" in ac_blob or "job" in ac_blob
-    ):
+    if project == "jobtracker" and resource == "jobs":
         return "\n".join([
             f"def {test_name}({self_arg}):",
             f'    """{description}"""',
@@ -291,13 +301,11 @@ def _fallback_pytest_function(
             '                    jobs.delete_job(target_table, item["id"])',
         ])
 
-    raw_path = str(ac.get("endpoint") or ac.get("path") or "/openapi.json")
-    normalized_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
     return "\n".join([
         f"def {test_name}({self_arg}):",
         f'    """{description}"""',
         f"    client = {client_class}()",
-        f'    client.get("{normalized_path}")',
+        '    client.get("/openapi.json")',
         "    assert client.status_code == codes.OK",
     ])
 
@@ -323,10 +331,12 @@ def _synthesize_pytest_function(
         f"The function signature MUST start with `{sig_hint}` at column 0 (unindented). "
         f"Instantiate `{client_class}()` inside the test, use `from requests import codes` (`codes.OK`, `codes.CREATED`, `codes.NOT_FOUND`, `codes.UNPROCESSABLE_ENTITY`), "
         "and check `client.status_code == codes.*` rather than raw integer status numbers. "
+        "Test real domain endpoints and fields (such as `unemployment` boolean defaults, updates, and moves), never `/openapi.json` for domain behavior. "
         "Clean up any records created during tests in a `try ... finally` block."
     )
     user_prompt = (
         f"Project: {project}\n"
+        f"Resource: {resource}\n"
         f"App PR #: {app_pr_number}\n"
         f"Test Name: {test_name}\n"
         f"Description: {description}\n"
@@ -338,11 +348,11 @@ def _synthesize_pytest_function(
         f"Write `{sig_hint}` using `{client_class}` and `codes.*` assertions."
     )
     generated = generate_code_with_gemini(system_prompt, user_prompt)
-    if generated:
+    if generated and "/openapi.json" not in generated:
         cleaned_fn = _extract_def_body(generated, test_name, in_class)
         if cleaned_fn:
             return cleaned_fn
-    return _fallback_pytest_function(project, resource, ac, test_name, description, in_class)
+    return _fallback_pytest_function(project, resource, test_name, description, in_class)
 
 
 def _append_method_to_file(
@@ -357,7 +367,11 @@ def _append_method_to_file(
     if helper_import and helper_import not in content:
         content = f"{helper_import}\n" + content
 
-    class_match = re.search(rf"(?m)^class\s+{re.escape(container)}\b.*:", content) if container else re.search(r"(?m)^class\s+\w+\b.*:", content)
+    class_match = (
+        re.search(rf"(?m)^class\s+{re.escape(container)}\b.*:", content)
+        if container
+        else re.search(r"(?m)^class\s+\w+\b.*:", content)
+    )
     if class_match:
         method_block = "\n" + _indent_block(fn_code, 4) + "\n"
         content = content.rstrip() + "\n" + method_block
@@ -384,17 +398,12 @@ def apply_be_placement(
     if lib_created:
         touched_files.append(lib_created)
 
-    raw_target = str(decision.get("target_file") or f"tests/{project}/api/test_{resource}.py")
-    target_rel = (
-        f"tests/{project}/api/test_{resource}.py"
-        if raw_target.endswith("/test_backend_changes.py")
-        else raw_target
-    )
+    target_rel = f"tests/{project}/api/test_{resource}.py"
     target_path = ROOT / target_rel
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     action = decision["action"]
-    test_name, description = _derive_behavior_slug(ac, app_pr_number)
+    test_name, description = _derive_behavior_slug(resource, ac, app_pr_number)
     if decision.get("target_test_name") and action == "update_existing_test":
         test_name = decision["target_test_name"]
 
@@ -410,7 +419,9 @@ def apply_be_placement(
 
     if target_path.exists() and action in {"append_to_existing_file", "create_new_file"}:
         existing_content = target_path.read_text(encoding="utf-8")
-        container = decision.get("target_container") or f"Test{_client_class_name(resource).removesuffix('Client')}"
+        container = decision.get("target_container")
+        if not container or container in {"TestBackendChanges", "TestVerify"}:
+            container = f"Test{_client_class_name(resource).removesuffix('Client')}"
         fn_code = _synthesize_pytest_function(
             project=project,
             resource=resource,
@@ -426,9 +437,8 @@ def apply_be_placement(
         touched_files.append(target_rel)
         return touched_files
 
-    # create_new_file when target does not yet exist
     container = decision.get("target_container")
-    if not container or container == "TestBackendChanges":
+    if not container or container in {"TestBackendChanges", "TestVerify"}:
         container = f"Test{_client_class_name(resource).removesuffix('Client')}"
 
     fn_code = _synthesize_pytest_function(
