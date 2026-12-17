@@ -104,9 +104,24 @@ def open_ai_generated_qa_pr(
     branch_name = f"ai-qa/{project}/app-pr-{app_pr_number}"
     pr_title = f"[AI-Generated QA][{project}] Tests for {app_repo} App PR #{app_pr_number}"
 
+    _git("config", "user.name", os.getenv("GIT_AUTHOR_NAME", "qa-bot[bot]"))
+    _git("config", "user.email", os.getenv("GIT_AUTHOR_EMAIL", "qa-bot[bot]@users.noreply.github.com"))
+
     _git("checkout", "-B", branch_name)
     for rel_path in sorted(set(touched_files)):
         _git("add", rel_path)
+
+    staged = subprocess.run(
+        ["git", "diff", "--cached", "--quiet"],
+        cwd=ROOT,
+    )
+    if staged.returncode == 0:
+        return {
+            "ai_qa_branch": branch_name,
+            "ai_qa_pr_url": None,
+            "status": "NO_CHANGES_TO_COMMIT",
+        }
+
     _git("commit", "-m", f"test(ai-qa): add/update {project} tests for {app_repo}#{app_pr_number}")
     _git("push", "-u", "origin", branch_name, "--force")
 
