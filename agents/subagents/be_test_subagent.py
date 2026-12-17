@@ -1,12 +1,12 @@
 """
 BE Test Sub-Agent — Executes QA Architect placement decisions for Pytest API suites.
 Supports:
-  - update_existing_test
-  - append_to_existing_file
-  - create_new_file (plus tests/<project>/lib/<resource>.py)
+  - append_to_existing_file (appends new test methods to the bottom of existing files)
+  - create_new_file (creates tests/<project>/lib/<resource>.py and tests/<project>/api/test_<resource>.py,
+    or appends to the bottom if the target file already exists on disk)
 
 Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
-following the Bins / TestBins client-and-codes pattern from tests/unit/bins.py and test_bins.py.
+following the resource client + status codes pattern.
 """
 from __future__ import annotations
 
@@ -65,15 +65,28 @@ def _derive_behavior_slug(ac: dict[str, Any], app_pr_number: int) -> tuple[str, 
     )
 
 
-def _client_class_name(project: str) -> str:
-    return "JobsClient" if project == "jobtracker" else "ApiClient"
+def _infer_resource(project: str, ac: dict[str, Any], decision: dict[str, Any]) -> str:
+    if decision.get("resource"):
+        return str(decision["resource"])
+    target_file = str(decision.get("target_file") or "")
+    match = re.search(r"/test_([a-z0-9_]+)\.py$", target_file)
+    if match and match.group(1) != "backend_changes":
+        return match.group(1)
+    blob = " ".join(str(ac.get(k) or "") for k in ("title", "description", "endpoint")).lower()
+    if project == "jobtracker" and any(k in blob for k in ("/api/jobs", "unemployment", "move", "job")):
+        return "jobs"
+    return "api"
 
 
-def _helper_rel_path(project: str, helper_rel_path: str | None) -> str:
-    if helper_rel_path:
+def _client_class_name(resource: str) -> str:
+    parts = [p for p in re.split(r"[^a-z0-9]+", resource.lower()) if p]
+    return "".join(p.capitalize() for p in parts) + "Client"
+
+
+def _helper_rel_path(project: str, resource: str, helper_rel_path: str | None) -> str:
+    if helper_rel_path and "api_helpers.py" not in helper_rel_path:
         return helper_rel_path
-    client_file = "jobs.py" if project == "jobtracker" else "api_client.py"
-    return f"tests/{project}/lib/{client_file}"
+    return f"tests/{project}/lib/{resource}.py"
 
 
 def _helper_import_line(rel_path: str, client_class: str) -> str:
@@ -81,26 +94,26 @@ def _helper_import_line(rel_path: str, client_class: str) -> str:
     return f"from {module_import} import {client_class}"
 
 
-def _ensure_lib_helper(project: str, helper_rel_path: str | None) -> str | None:
+def _ensure_lib_helper(project: str, resource: str, helper_rel_path: str | None) -> str | None:
     if not helper_rel_path:
         return None
     helper_path = ROOT / helper_rel_path
-    client_class = _client_class_name(project)
+    client_class = _client_class_name(resource)
     if not helper_path.exists():
         helper_path.parent.mkdir(parents=True, exist_ok=True)
         init_file = helper_path.parent / "__init__.py"
         if not init_file.exists():
             init_file.write_text("", encoding="utf-8")
 
-        if project == "jobtracker":
+        if project == "jobtracker" and resource == "jobs":
             helper_path.write_text(
                 "import os\n"
                 "from typing import Any\n"
                 "import httpx\n"
                 "from requests import codes\n\n\n"
-                "class JobsClient:\n"
+                f"class {client_class}:\n"
                 "    def __init__(self):\n"
-                '        """Initializes the JobsClient with a base URL for the API."""\n'
+                f'        """Initializes the {client_class} with a base URL for the API."""\n'
                 '        self.base_url = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")\n'
                 '        self.endpoint = f"{self.base_url}/api/jobs"\n'
                 "        self._status_code: int | None = None\n"
@@ -160,7 +173,7 @@ def _ensure_lib_helper(project: str, helper_rel_path: str | None) -> str | None:
                 "from requests import codes\n\n\n"
                 f"class {client_class}:\n"
                 "    def __init__(self):\n"
-                '        """Initializes the API client with a base URL."""\n'
+                f'        """Initializes the {client_class} with a base URL."""\n'
                 '        self.base_url = os.getenv("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")\n'
                 "        self._status_code: int | None = None\n\n"
                 "    @property\n"
@@ -191,11 +204,10 @@ def _extract_def_body(generated: str, test_name: str, in_class: bool) -> str | N
     lines = snippet.splitlines()
     first = lines[0].lstrip()
     expected_sig = f"def {test_name}(self):" if in_class else f"def {test_name}():"
-    if not in_class and "(self" in first:
-        first = first.replace("(self,", "(", 1).replace("(self)", "()", 1)
-    elif in_class and "()" in first:
-        first = first.replace("()", "(self)", 1)
-    lines[0] = first if first.startswith("def ") else expected_sig
+    if first.startswith("def ") and not first.startswith(f"def {test_name}("):
+        lines[0] = expected_sig
+    elif not in_class and "(self" in first:
+        lines[0] = first.replace("(self,", "(", 1).replace("(self)", "()", 1)
 
     body_lines = lines[1:]
     non_empty = [len(l) - len(l.lstrip(" ")) for l in body_lines if l.strip()]
@@ -209,16 +221,19 @@ def _extract_def_body(generated: str, test_name: str, in_class: bool) -> str | N
 
 def _fallback_pytest_function(
     project: str,
+    resource: str,
     ac: dict[str, Any],
     test_name: str,
     description: str,
     in_class: bool,
 ) -> str:
     self_arg = "self" if in_class else ""
-    client_class = _client_class_name(project)
+    client_class = _client_class_name(resource)
     ac_blob = json.dumps(ac).lower()
 
-    if project == "jobtracker" and ("unemployment" in ac_blob or "move" in ac_blob or "job" in ac_blob):
+    if project == "jobtracker" and resource == "jobs" and (
+        "unemployment" in ac_blob or "move" in ac_blob or "job" in ac_blob
+    ):
         return "\n".join([
             f"def {test_name}({self_arg}):",
             f'    """{description}"""',
@@ -239,7 +254,7 @@ def _fallback_pytest_function(
             "        assert created_row is not None",
             '        assert created_row.get("unemployment") is False',
             "",
-            "        updated = jobs.update_job(",
+            "        jobs.update_job(",
             "            source_table,",
             "            created_job_id,",
             '            {"company": company, "position": position, "unemployment": True},',
@@ -289,6 +304,7 @@ def _fallback_pytest_function(
 
 def _synthesize_pytest_function(
     project: str,
+    resource: str,
     app_pr_number: int,
     ac: dict[str, Any],
     test_name: str,
@@ -299,7 +315,7 @@ def _synthesize_pytest_function(
 ) -> str:
     domain_context = load_project_context(project)
     conventions = CONVENTIONS_PATH.read_text(encoding="utf-8") if CONVENTIONS_PATH.exists() else ""
-    client_class = _client_class_name(project)
+    client_class = _client_class_name(resource)
     sig_hint = f"def {test_name}(self):" if in_class else f"def {test_name}():"
     system_prompt = (
         "You are a Senior Staff SDET writing Pytest API tests in Python following the Bins / TestBins pattern. "
@@ -326,7 +342,30 @@ def _synthesize_pytest_function(
         cleaned_fn = _extract_def_body(generated, test_name, in_class)
         if cleaned_fn:
             return cleaned_fn
-    return _fallback_pytest_function(project, ac, test_name, description, in_class)
+    return _fallback_pytest_function(project, resource, ac, test_name, description, in_class)
+
+
+def _append_method_to_file(
+    target_path: Path,
+    fn_code: str,
+    helper_import: str,
+    container: str | None,
+) -> None:
+    content = target_path.read_text(encoding="utf-8")
+    if "from requests import codes" not in content:
+        content = "from requests import codes\n" + content
+    if helper_import and helper_import not in content:
+        content = f"{helper_import}\n" + content
+
+    class_match = re.search(rf"(?m)^class\s+{re.escape(container)}\b.*:", content) if container else re.search(r"(?m)^class\s+\w+\b.*:", content)
+    if class_match:
+        method_block = "\n" + _indent_block(fn_code, 4) + "\n"
+        content = content.rstrip() + "\n" + method_block
+    else:
+        func_block = "\n\n" + fn_code + "\n"
+        content = content.rstrip() + "\n" + func_block
+
+    target_path.write_text(content, encoding="utf-8")
 
 
 def apply_be_placement(
@@ -336,14 +375,21 @@ def apply_be_placement(
     decision: dict[str, Any],
 ) -> list[str]:
     touched_files: list[str] = []
-    lib_rel = _helper_rel_path(project, decision.get("recommended_lib_helper"))
-    client_class = _client_class_name(project)
+    resource = _infer_resource(project, ac, decision)
+    lib_rel = _helper_rel_path(project, resource, decision.get("recommended_lib_helper"))
+    client_class = _client_class_name(resource)
     helper_import = _helper_import_line(lib_rel, client_class)
-    lib_created = _ensure_lib_helper(project, lib_rel)
+
+    lib_created = _ensure_lib_helper(project, resource, lib_rel)
     if lib_created:
         touched_files.append(lib_created)
 
-    target_rel = decision["target_file"]
+    raw_target = str(decision.get("target_file") or f"tests/{project}/api/test_{resource}.py")
+    target_rel = (
+        f"tests/{project}/api/test_{resource}.py"
+        if raw_target.endswith("/test_backend_changes.py")
+        else raw_target
+    )
     target_path = ROOT / target_rel
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -362,41 +408,32 @@ def apply_be_placement(
         touched_files.append(target_rel)
         return touched_files
 
-    if action == "append_to_existing_file" and target_path.exists():
-        content = target_path.read_text(encoding="utf-8")
-        container = decision.get("target_container")
-        in_class = bool(container and f"class {container}" in content)
+    if target_path.exists() and action in {"append_to_existing_file", "create_new_file"}:
+        existing_content = target_path.read_text(encoding="utf-8")
+        container = decision.get("target_container") or f"Test{_client_class_name(resource).removesuffix('Client')}"
         fn_code = _synthesize_pytest_function(
             project=project,
+            resource=resource,
             app_pr_number=app_pr_number,
             ac=ac,
             test_name=test_name,
             description=description,
-            in_class=in_class,
-            existing_code=content,
+            in_class=bool(re.search(r"(?m)^class\s+\w+\b", existing_content)),
+            existing_code=existing_content,
             helper_import=helper_import,
         )
-
-        if "from requests import codes" not in content:
-            content = "from requests import codes\n" + content
-        if helper_import not in content:
-            content = f"{helper_import}\n" + content
-
-        if in_class:
-            method_block = "\n" + _indent_block(fn_code, 4) + "\n"
-            content = content.rstrip() + "\n" + method_block
-        else:
-            func_block = "\n\n" + fn_code + "\n"
-            content = content.rstrip() + "\n" + func_block
-
-        target_path.write_text(content, encoding="utf-8")
+        _append_method_to_file(target_path, fn_code, helper_import, container)
         touched_files.append(target_rel)
         return touched_files
 
-    # create_new_file
-    container = decision.get("target_container") or ("TestJobs" if project == "jobtracker" else "TestApi")
+    # create_new_file when target does not yet exist
+    container = decision.get("target_container")
+    if not container or container == "TestBackendChanges":
+        container = f"Test{_client_class_name(resource).removesuffix('Client')}"
+
     fn_code = _synthesize_pytest_function(
         project=project,
+        resource=resource,
         app_pr_number=app_pr_number,
         ac=ac,
         test_name=test_name,

@@ -5,8 +5,8 @@ Indexes existing Pytest API suites, Playwright E2E specs, and shared lib/ helper
 for a given project, loads CONVENTIONS.md + project domain markdown, and determines
 per Acceptance Criterion whether to:
   1. update_existing_test
-  2. append_to_existing_file
-  3. create_new_file (and optionally scaffold a shared helper under tests/<project>/lib/)
+  2. append_to_existing_file (preferred whenever target file already exists)
+  3. create_new_file (using domain-scoped <resource>.py and test_<resource>.py)
 """
 from __future__ import annotations
 
@@ -23,9 +23,11 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def _tokenize(text: str) -> set[str]:
-    stop = {"the", "and", "for", "with", "that", "when", "user", "can", "validate", "test", "api", "e2e", "spec"}
-    tokens = {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 2 and t not in stop}
-    return tokens
+    stop = {
+        "the", "and", "for", "with", "that", "when", "user", "can",
+        "validate", "test", "api", "e2e", "spec", "backend", "changes", "pr",
+    }
+    return {t for t in re.findall(r"[a-z0-9]+", text.lower()) if len(t) > 2 and t not in stop}
 
 
 def _normalize_layer(ac: dict[str, Any]) -> str:
@@ -35,6 +37,23 @@ def _normalize_layer(ac: dict[str, Any]) -> str:
     if raw_layer in {"frontend", "e2e", "ui", "fe"}:
         return "frontend"
     return "backend"
+
+
+def _infer_resource_slug(project: str, summary: str, ac_tokens: set[str]) -> str:
+    lower_summary = summary.lower()
+    if project == "jobtracker":
+        if any(tok in lower_summary for tok in ("/api/jobs", "unemployment", "move_job", "job_id", "table_name")) or (
+            ac_tokens & {"job", "jobs", "move", "unemployment"}
+        ):
+            return "jobs"
+        if "scraper" in lower_summary or "scraper" in ac_tokens:
+            return "scraper"
+    if project == "holiday_inventory":
+        for resource in ("bins", "items", "themes", "categories", "collections", "locations"):
+            if f"/{resource}" in lower_summary or resource in ac_tokens:
+                return resource
+    tokens = sorted(ac_tokens)
+    return tokens[0] if tokens else "core"
 
 
 def index_python_suite(api_dir: Path) -> list[dict[str, Any]]:
@@ -123,11 +142,6 @@ def build_suite_inventory(project: str) -> dict[str, Any]:
     }
 
 
-def _slugify_domain(text: str, fallback: str) -> str:
-    tokens = sorted(_tokenize(text))
-    return "_".join(tokens[:2]) if tokens else fallback
-
-
 def decide_placement(
     project: str,
     handoff: dict[str, Any],
@@ -143,72 +157,70 @@ def decide_placement(
         layer = _normalize_layer(ac)
         summary = f"{ac.get('title', '')} {ac.get('description', '')} {ac.get('endpoint', '')} {ac.get('route', '')}"
         ac_tokens = _tokenize(summary)
+        resource_slug = _infer_resource_slug(project, summary, ac_tokens)
 
         if layer == "backend":
             suites = inventory["api_suites"]
-            best_suite = None
-            best_score = 0
-            for suite in suites:
-                score = len(ac_tokens & set(suite["domain_tokens"]))
-                if score > best_score:
-                    best_score = score
-                    best_suite = suite
+            preferred_file = f"tests/{project}/api/test_{resource_slug}.py"
+            best_suite = next((s for s in suites if s["file"] == preferred_file), None)
 
-            if best_suite:
-                all_tests = best_suite["top_level_tests"] + [
-                    m for c in best_suite["classes"] for m in c["tests"]
-                ]
-                matching_test = next(
-                    (t for t in all_tests if len(ac_tokens & _tokenize(t)) >= 2),
-                    None,
-                )
-                container = best_suite["classes"][0]["name"] if best_suite["classes"] else None
-                if matching_test:
-                    decisions.append(
-                        {
-                            "ac_id": ac_id,
-                            "layer": "backend",
-                            "action": "update_existing_test",
-                            "target_file": best_suite["file"],
-                            "target_container": container,
-                            "target_test_name": matching_test,
-                            "recommended_lib_helper": None,
-                            "reusable_imports_or_fixtures": best_suite["fixtures"],
-                            "rationale": f"Existing test '{matching_test}' covers overlapping domain tokens in {best_suite['file']}.",
-                        }
+            if not best_suite:
+                best_score = 0
+                for suite in suites:
+                    score = len(ac_tokens & set(suite["domain_tokens"])) + (
+                        2 if resource_slug in suite["file"] else 0
                     )
-                else:
-                    decisions.append(
-                        {
-                            "ac_id": ac_id,
-                            "layer": "backend",
-                            "action": "append_to_existing_file",
-                            "target_file": best_suite["file"],
-                            "target_container": container,
-                            "target_test_name": None,
-                            "recommended_lib_helper": None,
-                            "reusable_imports_or_fixtures": best_suite["fixtures"],
-                            "rationale": f"Domain matches existing suite {best_suite['file']}; append new test case rather than creating a fragmented file.",
-                        }
-                    )
-            else:
-                domain_slug = _slugify_domain(summary, "core_api")
-                lib_helper = (
-                    f"tests/{project}/lib/api_helpers.py"
-                    if not any(p.endswith("api_helpers.py") for p in inventory["shared_lib_files"])
-                    else None
-                )
+                    if score > best_score:
+                        best_score = score
+                        best_suite = suite
+
+            target_lib = f"tests/{project}/lib/{resource_slug}.py"
+            lib_helper = target_lib if target_lib not in inventory["shared_lib_files"] else None
+
+            if best_suite and (ROOT / best_suite["file"]).exists():
+                container = best_suite["classes"][0]["name"] if best_suite["classes"] else f"Test{resource_slug.capitalize()}"
                 decisions.append(
                     {
                         "ac_id": ac_id,
                         "layer": "backend",
-                        "action": "create_new_file",
-                        "target_file": f"tests/{project}/api/test_{domain_slug}.py",
-                        "target_container": f"Test{domain_slug.title().replace('_', '')}",
+                        "resource": resource_slug,
+                        "action": "append_to_existing_file",
+                        "target_file": best_suite["file"],
+                        "target_container": container,
+                        "target_test_name": None,
+                        "recommended_lib_helper": lib_helper,
+                        "reusable_imports_or_fixtures": best_suite["fixtures"],
+                        "rationale": f"Appending new test method to bottom of existing suite {best_suite['file']}.",
+                    }
+                )
+            elif (ROOT / preferred_file).exists():
+                decisions.append(
+                    {
+                        "ac_id": ac_id,
+                        "layer": "backend",
+                        "resource": resource_slug,
+                        "action": "append_to_existing_file",
+                        "target_file": preferred_file,
+                        "target_container": f"Test{resource_slug.capitalize()}",
                         "target_test_name": None,
                         "recommended_lib_helper": lib_helper,
                         "reusable_imports_or_fixtures": [],
-                        "rationale": "No existing API suite covers this resource; creating domain-scoped test module.",
+                        "rationale": f"Target file {preferred_file} already exists; appending new test method at bottom.",
+                    }
+                )
+            else:
+                decisions.append(
+                    {
+                        "ac_id": ac_id,
+                        "layer": "backend",
+                        "resource": resource_slug,
+                        "action": "create_new_file",
+                        "target_file": preferred_file,
+                        "target_container": f"Test{resource_slug.capitalize()}",
+                        "target_test_name": None,
+                        "recommended_lib_helper": lib_helper,
+                        "reusable_imports_or_fixtures": [],
+                        "rationale": f"Creating resource-scoped suite {preferred_file} and helper {target_lib}.",
                     }
                 )
         else:
@@ -229,42 +241,24 @@ def decide_placement(
                         suites[0],
                     )
 
-            if best_suite:
-                matching_test = next(
-                    (t for t in best_suite["tests"] if len(ac_tokens & _tokenize(t)) >= 2),
-                    None,
-                )
+            if best_suite and (ROOT / best_suite["file"]).exists():
                 container = best_suite["describes"][0] if best_suite["describes"] else None
-                if matching_test:
-                    decisions.append(
-                        {
-                            "ac_id": ac_id,
-                            "layer": "frontend",
-                            "action": "update_existing_test",
-                            "target_file": best_suite["file"],
-                            "target_container": container,
-                            "target_test_name": matching_test,
-                            "recommended_lib_helper": None,
-                            "reusable_imports_or_fixtures": inventory["shared_lib_files"],
-                            "rationale": f"Existing Playwright test '{matching_test}' overlaps with this AC.",
-                        }
-                    )
-                else:
-                    decisions.append(
-                        {
-                            "ac_id": ac_id,
-                            "layer": "frontend",
-                            "action": "append_to_existing_file",
-                            "target_file": best_suite["file"],
-                            "target_container": container,
-                            "target_test_name": None,
-                            "recommended_lib_helper": None,
-                            "reusable_imports_or_fixtures": inventory["shared_lib_files"],
-                            "rationale": f"UI flow belongs inside existing suite {best_suite['file']}.",
-                        }
-                    )
+                decisions.append(
+                    {
+                        "ac_id": ac_id,
+                        "layer": "frontend",
+                        "resource": resource_slug,
+                        "action": "append_to_existing_file",
+                        "target_file": best_suite["file"],
+                        "target_container": container,
+                        "target_test_name": None,
+                        "recommended_lib_helper": None,
+                        "reusable_imports_or_fixtures": inventory["shared_lib_files"],
+                        "rationale": f"Appending new Playwright test to bottom of existing spec {best_suite['file']}.",
+                    }
+                )
             else:
-                domain_slug = _slugify_domain(summary, "core_ui").replace("_", "-")
+                domain_slug = resource_slug.replace("_", "-")
                 lib_helper = (
                     f"tests/{project}/lib/uiHelpers.ts"
                     if not any(p.endswith("uiHelpers.ts") for p in inventory["shared_lib_files"])
@@ -274,6 +268,7 @@ def decide_placement(
                     {
                         "ac_id": ac_id,
                         "layer": "frontend",
+                        "resource": resource_slug,
                         "action": "create_new_file",
                         "target_file": f"tests/{project}/e2e/{domain_slug}.spec.ts",
                         "target_container": f"{domain_slug.replace('-', ' ').title()} Suite",
