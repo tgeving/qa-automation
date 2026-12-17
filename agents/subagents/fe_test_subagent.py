@@ -74,15 +74,15 @@ def _derive_fe_test_title(resource: str, ac: dict[str, Any], app_pr_number: int)
 
     if resource == "jobs" and "unemployment" in blob:
         if "move" in blob or "bucket" in blob or "table" in blob:
-            return "preserves unemployment flag when moving a job across tables"
+            return "preserves unemployment checkbox state when moving a job across buckets"
         if "edit" in blob or "update" in blob or "toggle" in blob or "checkbox" in blob:
-            return "updates and persists unemployment state on job records"
-        return "creates and displays unemployment state on job records"
+            return "toggles unemployment checkbox in modal and table and persists across reload"
+        return "creates job with unemployment checkbox in modal and displays it before bucket in table"
 
     if not is_generic:
         return raw_title
 
-    return f"validates {resource.replace('-', ' ')} behavior for PR #{app_pr_number}"
+    return f"validates {resource.replace('-', ' ')} workflows and UI state for PR #{app_pr_number}"
 
 
 def _helper_class_name(resource: str) -> str:
@@ -113,21 +113,46 @@ def _ensure_ui_lib(project: str, resource: str, helper_rel_path: str | None) -> 
         helper_path.parent.mkdir(parents=True, exist_ok=True)
         if project == "jobtracker" and resource == "jobs":
             helper_path.write_text(
-                "import { Page, expect } from '@playwright/test';\n\n"
+                "import { Page, expect, Locator } from '@playwright/test';\n\n"
                 f"export class {helper_class} {{\n"
                 "  constructor(private readonly page: Page) {}\n\n"
                 "  async goto() {\n"
                 "    await this.page.goto('/');\n"
                 "    await expect(this.page.getByRole('heading', { name: /jobfinder/i })).toBeVisible();\n"
                 "  }\n\n"
-                "  async openAddJobModal() {\n"
-                "    const trigger = this.page.getByRole('button', { name: /add job|new job|\\+/i }).first();\n"
-                "    await trigger.click();\n"
+                "  async expectUnemploymentColumnHeader() {\n"
+                "    await expect(this.page.getByRole('columnheader', { name: /unemployment/i })).toBeVisible();\n"
                 "  }\n\n"
-                "  async setUnemploymentChecked(checked: boolean) {\n"
-                "    const toggle = this.page.getByRole('checkbox', { name: /unemployment/i });\n"
-                "    if (await toggle.count()) {\n"
-                "      await toggle.setChecked(checked);\n"
+                "  async openAddJobModal() {\n"
+                "    await this.page.getByRole('button', { name: /add new job|add job|new job/i }).first().click();\n"
+                "  }\n\n"
+                "  async fillJobModal(fields: { company: string; position: string; unemployment?: boolean }) {\n"
+                "    await this.page.getByPlaceholder(/company/i).fill(fields.company);\n"
+                "    await this.page.getByPlaceholder(/position/i).fill(fields.position);\n"
+                "    if (typeof fields.unemployment === 'boolean') {\n"
+                "      const dialog = this.page.getByRole('dialog');\n"
+                "      const checkbox = dialog.getByRole('checkbox', { name: /unemployment/i });\n"
+                "      await checkbox.setChecked(fields.unemployment);\n"
+                "    }\n"
+                "  }\n\n"
+                "  async submitJobModal() {\n"
+                "    await this.page.getByRole('button', { name: /save job|update job/i }).click();\n"
+                "  }\n\n"
+                "  async openEditJobModal(companyText: string) {\n"
+                "    const row = this.jobRow(companyText);\n"
+                "    await row.getByRole('button', { name: /edit/i }).click();\n"
+                "  }\n\n"
+                "  jobRow(companyText: string): Locator {\n"
+                "    return this.page.getByRole('row').filter({ hasText: companyText }).first();\n"
+                "  }\n\n"
+                "  rowUnemploymentCheckbox(companyText: string): Locator {\n"
+                "    return this.jobRow(companyText).getByRole('checkbox', { name: /unemployment/i });\n"
+                "  }\n\n"
+                "  async deleteJob(companyText: string) {\n"
+                "    const row = this.jobRow(companyText);\n"
+                "    if (await row.count()) {\n"
+                "      await row.getByRole('button', { name: /delete/i }).click();\n"
+                "      await this.page.getByRole('button', { name: /confirm|delete/i }).last().click();\n"
                 "    }\n"
                 "  }\n"
                 "}\n",
@@ -162,7 +187,16 @@ def _is_valid_playwright_test(generated: str) -> bool:
         return False
     if re.search(r"""locator\(\s*['"`]//""", generated):
         return False
-    return True
+    has_semantic_locator = bool(
+        re.search(r"\bgetBy(Role|Label|Placeholder|Text|TestId)\b", generated)
+    )
+    has_real_action_or_assertion = bool(
+        re.search(
+            r"\b(toBeChecked|toBeVisible|toContainText|toHaveText|click|fill|setChecked|selectOption)\b",
+            generated,
+        )
+    )
+    return has_semantic_locator and has_real_action_or_assertion
 
 
 def _synthesize_playwright_test(
@@ -181,14 +215,14 @@ def _synthesize_playwright_test(
     test_label = f"[AI-Generated QA — App PR #{app_pr_number}] {title}"
 
     system_prompt = (
-        "You are a Principal QA Automation Engineer writing Playwright TypeScript tests. "
+        "You are a Principal QA Automation Engineer writing thorough Playwright TypeScript E2E tests. "
         "Output ONLY a single `test('...', async ({ page }) => { ... });` block (no markdown fences, no imports, no prose). "
         "STRICT RULES:\n"
         "1. NEVER use positional .nth() selectors or XPath selectors.\n"
         "2. Prefer semantic locators: getByRole, getByLabel, getByPlaceholder, getByText, or filter({ hasText }).\n"
         f"3. Reuse `{helper_class}` from `{helper_import}` when helpful.\n"
-        "4. Assert concrete UI behavior (form controls, unemployment field/state, table rows, or modal state)—never only `page.locator('body').toBeVisible()`.\n"
-        "5. Clean up any test data created during the test."
+        "4. Write complete end-to-end UI steps (opening modals/forms, filling/toggling controls, submitting, verifying table/row/reload state, and cleaning up created test data)—never shallow smoke checks.\n"
+        "5. Clean up any test data created during the test in a try/finally block."
     )
     user_prompt = (
         f"Project: {project}\n"
@@ -208,6 +242,33 @@ def _synthesize_playwright_test(
     if generated and _is_valid_playwright_test(generated):
         return "\n" + _indent_block(generated.strip(), 2) + "\n"
 
+    ac_blob = json.dumps(ac).lower()
+    if project == "jobtracker" and resource == "jobs" and "unemployment" in ac_blob:
+        return (
+            f"\n  test('{test_label}', async ({{ page }}) => {{\n"
+            f"    const helper = new {helper_class}(page);\n"
+            "    const company = `QA Unemployment UI ${Date.now()}`;\n"
+            "    await helper.goto();\n"
+            "    await helper.expectUnemploymentColumnHeader();\n"
+            "    try {\n"
+            "      await helper.openAddJobModal();\n"
+            "      await helper.fillJobModal({ company, position: 'SDET', unemployment: true });\n"
+            "      await helper.submitJobModal();\n"
+            "      await expect(helper.jobRow(company)).toBeVisible();\n"
+            "      await expect(helper.rowUnemploymentCheckbox(company)).toBeChecked();\n"
+            "      await page.reload();\n"
+            "      await expect(helper.rowUnemploymentCheckbox(company)).toBeChecked();\n"
+            "      await helper.openEditJobModal(company);\n"
+            "      await expect(page.getByRole('dialog').getByRole('checkbox', { name: /unemployment/i })).toBeChecked();\n"
+            "      await page.getByRole('dialog').getByRole('checkbox', { name: /unemployment/i }).uncheck();\n"
+            "      await helper.submitJobModal();\n"
+            "      await expect(helper.rowUnemploymentCheckbox(company)).not.toBeChecked();\n"
+            "    } finally {\n"
+            "      await helper.deleteJob(company);\n"
+            "    }\n"
+            "  });\n"
+        )
+
     given_comment = ac.get("given") or f"The {project} UI is loaded"
     when_comment = ac.get("when") or f"The user interacts with {resource.replace('-', ' ')} controls"
     then_comment = ac.get("then") or "The updated field or table state is reflected in the UI"
@@ -218,95 +279,7 @@ def _synthesize_playwright_test(
         f"    // Then: {then_comment}\n"
         f"    const helper = new {helper_class}(page);\n"
         "    await helper.goto();\n"
-        "    await expect(page.getByRole('main')).toBeVisible();\n"
+        "    await expect(page.getByRole('table').first()).toBeVisible();\n"
+        "    await expect(page.getByRole('row').nth(1)).toBeVisible();\n"
         "  });\n"
     )
-
-
-def _append_test_to_spec(target_path: Path, new_test_block: str, helper_import: str) -> None:
-    content = target_path.read_text(encoding="utf-8")
-    if helper_import and helper_import not in content:
-        content = f"{helper_import}\n" + content
-
-    last_close = content.rfind("});")
-    if last_close != -1:
-        content = content[:last_close] + new_test_block + content[last_close:]
-    else:
-        content = content.rstrip() + "\n" + new_test_block
-
-    target_path.write_text(content, encoding="utf-8")
-
-
-def apply_fe_placement(
-    project: str,
-    app_pr_number: int,
-    ac: dict[str, Any],
-    decision: dict[str, Any],
-    diff_context: str = "",
-) -> list[str]:
-    touched_files: list[str] = []
-    resource = _infer_fe_resource(project, ac, decision)
-    lib_rel = _helper_rel_path(project, resource, decision.get("recommended_lib_helper"))
-    helper_class = _helper_class_name(resource)
-    helper_import = _helper_import_line(lib_rel, helper_class)
-
-    lib_created = _ensure_ui_lib(project, resource, lib_rel)
-    if lib_created:
-        touched_files.append(lib_created)
-
-    target_rel = f"tests/{project}/e2e/{resource}.spec.ts"
-    target_path = ROOT / target_rel
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-
-    action = decision["action"]
-    title = _derive_fe_test_title(resource, ac, app_pr_number).replace("'", "\\'")
-
-    if action == "update_existing_test" and target_path.exists():
-        content = target_path.read_text(encoding="utf-8")
-        existing_name = decision.get("target_test_name") or ""
-        marker = f"// [AI-Generated QA Update — App PR #{app_pr_number}]: {title}"
-        if existing_name and existing_name in content and marker not in content:
-            pattern = re.compile(
-                rf"(test\(\s*['\"`]{re.escape(existing_name)}['\"`]\s*,\s*async\s*\([^\)]*\)\s*=>\s*\{{)"
-            )
-            content = pattern.sub(rf"\1\n    {marker}", content, count=1)
-            target_path.write_text(content, encoding="utf-8")
-        touched_files.append(target_rel)
-        return touched_files
-
-    if target_path.exists() and action in {"append_to_existing_file", "create_new_file"}:
-        existing_content = target_path.read_text(encoding="utf-8")
-        new_test_block = _synthesize_playwright_test(
-            project=project,
-            resource=resource,
-            app_pr_number=app_pr_number,
-            ac=ac,
-            title=title,
-            existing_code=existing_content,
-            diff_context=diff_context,
-            helper_import=helper_import,
-        )
-        _append_test_to_spec(target_path, new_test_block, helper_import)
-        touched_files.append(target_rel)
-        return touched_files
-
-    suite_name = decision.get("target_container") or f"{resource.replace('-', ' ').title()} Suite"
-    new_test_block = _synthesize_playwright_test(
-        project=project,
-        resource=resource,
-        app_pr_number=app_pr_number,
-        ac=ac,
-        title=title,
-        diff_context=diff_context,
-        helper_import=helper_import,
-    )
-    spec_code = (
-        "import { test, expect } from '@playwright/test';\n"
-        f"{helper_import}\n\n"
-        f"test.describe('{suite_name}', () => {{\n"
-        f"{new_test_block}"
-        "});\n"
-    )
-    target_path.write_text(spec_code, encoding="utf-8")
-    touched_files.append(target_rel)
-    return touched_files
