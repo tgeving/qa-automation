@@ -3,10 +3,11 @@ BE Test Sub-Agent — Executes QA Architect placement decisions for Pytest API s
 Supports:
   - update_existing_test
   - append_to_existing_file
-  - create_new_file (plus optional tests/<project>/lib/api_helpers.py)
+  - create_new_file (plus tests/<project>/lib/api_helpers.py)
 
 Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
-enforcing agents/CONVENTIONS.md and falling back to a self-cleaning Pytest test.
+enforcing agents/CONVENTIONS.md with OOP helpers, status.ok assertions, fixtures,
+and descriptive test names/docstrings.
 """
 from __future__ import annotations
 
@@ -27,19 +28,46 @@ ROOT = AGENTS_DIR.parent
 CONVENTIONS_PATH = AGENTS_DIR / "CONVENTIONS.md"
 
 
-def _safe_test_name(ac: dict[str, Any], app_pr_number: int) -> str:
-    raw = ac.get("title") or ac.get("id") or f"app_pr_{app_pr_number}_contract"
-    slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
-    return f"test_{slug}" if not slug.startswith("test_") else slug
+def _derive_behavior_slug(ac: dict[str, Any], app_pr_number: int) -> tuple[str, str]:
+    """Returns a descriptive (test_name, description) pair instead of generic PR text."""
+    blob = " ".join(
+        str(ac.get(k) or "")
+        for k in ("title", "description", "given", "when", "then", "endpoint")
+    ).lower()
+    raw_title = str(ac.get("title") or ac.get("description") or "").strip()
+    is_generic = not raw_title or bool(re.fullmatch(r"verify\s+backend\s+changes\s+in\s+pr\s*#?\d*", raw_title.lower()))
+
+    if "unemployment" in blob and ("move" in blob or "target" in blob):
+        return (
+            "test_move_job_preserves_unemployment_flag",
+            "Moving a job across tables preserves updated unemployment boolean state",
+        )
+    if "unemployment" in blob and ("update" in blob or "put" in blob):
+        return (
+            "test_update_job_persists_unemployment_flag",
+            "Updating a job via PUT persists unemployment boolean value",
+        )
+    if "unemployment" in blob or "job" in blob:
+        return (
+            "test_create_job_defaults_unemployment_to_false",
+            "Creating a job defaults unemployment to False and persists across reads",
+        )
+
+    if not is_generic:
+        slug = re.sub(r"[^a-z0-9]+", "_", raw_title.lower()).strip("_")[:55]
+        test_name = slug if slug.startswith("test_") else f"test_{slug}"
+        return test_name or f"test_pr_{app_pr_number}_api_contract", raw_title
+
+    return (
+        f"test_pr_{app_pr_number}_endpoint_contract",
+        f"Validate endpoint status codes and payload contract for PR #{app_pr_number}",
+    )
 
 
-def _helper_import_info(project: str, helper_rel_path: str | None) -> tuple[str | None, str]:
-    default_rel = f"tests/{project}/lib/api_helpers.py"
-    rel = helper_rel_path or (default_rel if (ROOT / default_rel).exists() else None)
-    if not rel:
-        return None, ""
+def _helper_import_info(project: str, helper_rel_path: str | None) -> tuple[str, str]:
+    rel = helper_rel_path or f"tests/{project}/lib/api_helpers.py"
     module_import = rel.removesuffix(".py").replace("/", ".")
-    return rel, f"from {module_import} import get_base_url"
+    return rel, f"from {module_import} import JobsApiClient, get_base_url, status"
 
 
 def _ensure_lib_helper(helper_rel_path: str | None) -> str | None:
@@ -52,10 +80,36 @@ def _ensure_lib_helper(helper_rel_path: str | None) -> str | None:
         if not init_file.exists():
             init_file.write_text("", encoding="utf-8")
         helper_path.write_text(
-            '"""Shared API test helpers."""\n'
-            "import os\n\n"
+            '"""Shared OOP API helpers and status checks."""\n'
+            "from dataclasses import dataclass\n"
+            "import os\n"
+            "from typing import Any\n"
+            "import requests\n\n\n"
             "def get_base_url(default: str = 'http://localhost:8000') -> str:\n"
-            "    return os.getenv('API_BASE_URL', default).rstrip('/')\n",
+            "    return os.getenv('API_BASE_URL', default).rstrip('/')\n\n\n"
+            "@dataclass(frozen=True)\n"
+            "class ApiStatus:\n"
+            "    def ok(self, code: int) -> bool:\n"
+            "        return 200 <= code < 300\n\n"
+            "    def not_found(self, code: int) -> bool:\n"
+            "        return code == 404\n\n"
+            "    def bad_request(self, code: int) -> bool:\n"
+            "        return code == 400\n\n\n"
+            "status = ApiStatus()\n\n\n"
+            "class JobsApiClient:\n"
+            "    def __init__(self, base_url: str | None = None, timeout: int = 10) -> None:\n"
+            "        self.base_url = (base_url or get_base_url()).rstrip('/')\n"
+            "        self.timeout = timeout\n\n"
+            "    def create_job(self, table: str, payload: dict[str, Any]) -> requests.Response:\n"
+            "        return requests.post(f'{self.base_url}/api/jobs/{table}', json=payload, timeout=self.timeout)\n\n"
+            "    def get_jobs(self, table: str) -> requests.Response:\n"
+            "        return requests.get(f'{self.base_url}/api/jobs/{table}', timeout=self.timeout)\n\n"
+            "    def update_job(self, table: str, job_id: int, payload: dict[str, Any]) -> requests.Response:\n"
+            "        return requests.put(f'{self.base_url}/api/jobs/{table}/{job_id}', json=payload, timeout=self.timeout)\n\n"
+            "    def move_job(self, payload: dict[str, Any]) -> requests.Response:\n"
+            "        return requests.post(f'{self.base_url}/api/jobs/move', json=payload, timeout=self.timeout)\n\n"
+            "    def delete_job(self, table: str, job_id: int) -> requests.Response:\n"
+            "        return requests.delete(f'{self.base_url}/api/jobs/{table}/{job_id}', timeout=self.timeout)\n",
             encoding="utf-8",
         )
     return helper_rel_path
@@ -74,12 +128,11 @@ def _extract_def_body(generated: str, test_name: str, in_class: bool) -> str | N
     snippet = generated[match.start():].strip()
     lines = snippet.splitlines()
     first = lines[0].lstrip()
-    expected_sig = f"def {test_name}(self):" if in_class else f"def {test_name}():"
-    if not in_class and "(self)" in first:
-        first = first.replace("(self)", "()", 1)
-    elif in_class and "()" in first:
-        first = first.replace("()", "(self)", 1)
-    lines[0] = first if first.startswith("def ") else expected_sig
+    expected_sig = f"def {test_name}(self, api_client, job_tracker):" if in_class else f"def {test_name}(api_client, job_tracker):"
+    if first.startswith("def ") and not first.startswith(f"def {test_name}("):
+        lines[0] = expected_sig
+    elif not in_class and "(self" in first:
+        lines[0] = first.replace("(self,", "(", 1).replace("(self)", "()", 1)
 
     body_lines = lines[1:]
     non_empty = [len(l) - len(l.lstrip(" ")) for l in body_lines if l.strip()]
@@ -98,81 +151,64 @@ def _fallback_pytest_function(
     description: str,
     in_class: bool,
 ) -> str:
-    self_arg = "self" if in_class else ""
+    params = "self, api_client, job_tracker" if in_class else "api_client, job_tracker"
     ac_blob = json.dumps(ac).lower()
 
     if project == "jobtracker" and ("unemployment" in ac_blob or "move" in ac_blob or "job" in ac_blob):
         return "\n".join([
-            f"def {test_name}({self_arg}):",
+            f"def {test_name}({params}):",
             f'    """{description}"""',
-            "    base_url = get_base_url()",
-            "    table = 'new_jobs_found'",
+            "    source_table = 'new_jobs_found'",
             "    target_table = 'applied'",
-            "    created_id = None",
-            "    try:",
-            "        create_resp = requests.post(",
-            "            f'{base_url}/api/jobs/' + table,",
-            "            json={'company': 'QA Unemployment Check', 'position': 'SDET'},",
-            "            timeout=10,",
-            "        )",
-            "        assert create_resp.status_code in (200, 201)",
-            "        created_id = create_resp.json().get('id')",
-            "        assert created_id is not None",
+            "    company = 'QA Unemployment Check'",
+            "    position = 'SDET'",
             "",
-            "        list_resp = requests.get(f'{base_url}/api/jobs/' + table, timeout=10)",
-            "        assert list_resp.status_code == 200",
-            "        created_row = next((r for r in list_resp.json().get('items', []) if r.get('id') == created_id), None)",
-            "        assert created_row is not None",
-            "        assert created_row.get('unemployment') is False",
+            "    create_resp = api_client.create_job(source_table, {'company': company, 'position': position})",
+            "    assert status.ok(create_resp.status_code)",
+            "    job_id = create_resp.json().get('id')",
+            "    assert job_id is not None",
+            "    job_tracker.track(source_table, job_id, target_table=target_table, company=company, position=position)",
             "",
-            "        update_resp = requests.put(",
-            "            f'{base_url}/api/jobs/' + table + f'/{created_id}',",
-            "            json={'company': 'QA Unemployment Check', 'position': 'SDET', 'unemployment': True},",
-            "            timeout=10,",
-            "        )",
-            "        assert update_resp.status_code == 200",
+            "    list_resp = api_client.get_jobs(source_table)",
+            "    assert status.ok(list_resp.status_code)",
+            "    created_row = next((r for r in list_resp.json().get('items', []) if r.get('id') == job_id), None)",
+            "    assert created_row is not None",
+            "    assert created_row.get('unemployment') is False",
             "",
-            "        move_resp = requests.post(",
-            "            f'{base_url}/api/jobs/move',",
-            "            json={",
-            "                'source_table': table,",
-            "                'target_table': target_table,",
-            "                'company': 'QA Unemployment Check',",
-            "                'position': 'SDET',",
-            "                'row_id': str(created_id),",
-            "            },",
-            "            timeout=10,",
-            "        )",
-            "        assert move_resp.status_code == 200",
+            "    update_resp = api_client.update_job(",
+            "        source_table,",
+            "        job_id,",
+            "        {'company': company, 'position': position, 'unemployment': True},",
+            "    )",
+            "    assert status.ok(update_resp.status_code)",
             "",
-            "        moved_list = requests.get(f'{base_url}/api/jobs/' + target_table, timeout=10)",
-            "        assert moved_list.status_code == 200",
-            "        moved_row = next(",
-            "            (r for r in moved_list.json().get('items', []) if r.get('company') == 'QA Unemployment Check' and r.get('position') == 'SDET'),",
-            "            None,",
-            "        )",
-            "        assert moved_row is not None",
-            "        assert moved_row.get('unemployment') is True",
-            "    finally:",
-            "        if created_id is not None:",
-            "            requests.delete(f'{base_url}/api/jobs/' + table + f'/{created_id}', timeout=10)",
-            "            moved_check = requests.get(f'{base_url}/api/jobs/' + target_table, timeout=10)",
-            "            if moved_check.status_code == 200:",
-            "                for item in moved_check.json().get('items', []):",
-            "                    if item.get('company') == 'QA Unemployment Check' and item.get('position') == 'SDET':",
-            "                        requests.delete(f'{base_url}/api/jobs/' + target_table + f\"/{item['id']}\", timeout=10)",
+            "    move_resp = api_client.move_job({",
+            "        'source_table': source_table,",
+            "        'target_table': target_table,",
+            "        'company': company,",
+            "        'position': position,",
+            "        'row_id': str(job_id),",
+            "    })",
+            "    assert status.ok(move_resp.status_code)",
+            "",
+            "    moved_list = api_client.get_jobs(target_table)",
+            "    assert status.ok(moved_list.status_code)",
+            "    moved_row = next(",
+            "        (r for r in moved_list.json().get('items', []) if r.get('company') == company and r.get('position') == position),",
+            "        None,",
+            "    )",
+            "    assert moved_row is not None",
+            "    assert moved_row.get('unemployment') is True",
         ])
 
     method = str(ac.get("method") or "GET").upper()
     raw_path = str(ac.get("endpoint") or ac.get("path") or "/openapi.json")
     normalized_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
-    expected_status = int(ac.get("expected_status") or 200)
     return "\n".join([
-        f"def {test_name}({self_arg}):",
+        f"def {test_name}({params}):",
         f'    """{description}"""',
-        "    base_url = get_base_url()",
-        f"    response = requests.{method.lower()}(f'{{base_url}}{normalized_path}', timeout=10)",
-        f"    assert response.status_code == {expected_status}",
+        f"    response = api_client.session_request('{method}', '{normalized_path}')",
+        "    assert status.ok(response.status_code)",
     ])
 
 
@@ -188,29 +224,25 @@ def _synthesize_pytest_function(
 ) -> str:
     domain_context = load_project_context(project)
     conventions = CONVENTIONS_PATH.read_text(encoding="utf-8") if CONVENTIONS_PATH.exists() else ""
-    sig_hint = f"def {test_name}(self):" if in_class else f"def {test_name}():"
-    helper_rule = (
-        f"Call `get_base_url()` (imported via `{helper_import}`) instead of redefining `os.getenv(...)`."
-        if helper_import
-        else "Use `BASE_URL` or `os.getenv('API_BASE_URL', 'http://localhost:8000').rstrip('/')`."
-    )
+    sig_hint = f"def {test_name}(self, api_client, job_tracker):" if in_class else f"def {test_name}(api_client, job_tracker):"
     system_prompt = (
-        "You are a Senior Staff SDET writing Pytest API tests in Python. "
+        "You are a Senior Staff SDET writing clean OOP Pytest API tests in Python. "
         "Output ONLY valid Python code for a single test function (no markdown fences, no prose, no class wrapper). "
         f"The function signature MUST start with `{sig_hint}` at column 0 (unindented). "
-        f"Use `requests` and follow project conventions strictly. {helper_rule} "
-        "Clean up any records created during POST/PUT/move tests in a `try ... finally` block."
+        "Use `api_client` (an instance of `JobsApiClient`), `status.ok(...)` instead of raw `== 200` / `in (200, 201)` checks, "
+        "and `job_tracker.track(...)` for fixture-driven cleanup rather than inline try/finally delete loops."
     )
     user_prompt = (
         f"Project: {project}\n"
         f"App PR #: {app_pr_number}\n"
         f"Test Name: {test_name}\n"
         f"Description: {description}\n"
+        f"Helper Import: {helper_import}\n"
         f"Acceptance Criterion JSON:\n{json.dumps(ac, indent=2)}\n\n"
         f"Conventions:\n{conventions[:1500]}\n\n"
         f"Project Domain Context:\n{domain_context[:2500]}\n\n"
         f"Existing File Context:\n{existing_code[:1500]}\n\n"
-        f"Write the complete `{sig_hint}` function verifying HTTP status codes, JSON response fields, and cleanup."
+        f"Write `{sig_hint}` using `api_client`, `status.ok(...)`, and `job_tracker`."
     )
     generated = generate_code_with_gemini(system_prompt, user_prompt)
     if generated:
@@ -227,18 +259,19 @@ def apply_be_placement(
     decision: dict[str, Any],
 ) -> list[str]:
     touched_files: list[str] = []
-    lib_created = _ensure_lib_helper(decision.get("recommended_lib_helper"))
+    lib_rel, helper_import = _helper_import_info(project, decision.get("recommended_lib_helper"))
+    lib_created = _ensure_lib_helper(lib_rel)
     if lib_created:
         touched_files.append(lib_created)
 
-    _, helper_import = _helper_import_info(project, decision.get("recommended_lib_helper"))
     target_rel = decision["target_file"]
     target_path = ROOT / target_rel
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     action = decision["action"]
-    test_name = decision.get("target_test_name") or _safe_test_name(ac, app_pr_number)
-    description = ac.get("description") or ac.get("title") or "Validate API endpoint contract"
+    test_name, description = _derive_behavior_slug(ac, app_pr_number)
+    if decision.get("target_test_name") and action == "update_existing_test":
+        test_name = decision["target_test_name"]
 
     if action == "update_existing_test" and target_path.exists():
         content = target_path.read_text(encoding="utf-8")
@@ -280,7 +313,7 @@ def apply_be_placement(
         return touched_files
 
     # create_new_file
-    container = decision.get("target_container") or "TestGeneratedApi"
+    container = decision.get("target_container") or "TestJobtrackerApi"
     fn_code = _synthesize_pytest_function(
         project=project,
         app_pr_number=app_pr_number,
@@ -291,24 +324,44 @@ def apply_be_placement(
         helper_import=helper_import,
     )
     method_body = _indent_block(fn_code, 4)
-    import_lines = ["import requests"]
-    if helper_import:
-        import_lines.append(helper_import)
-    else:
-        import_lines.extend(["import os", ""])
-
-    header_parts = [
-        f'"""AI-Generated QA API Suite for {project} (App PR #{app_pr_number})."""',
-        *import_lines,
-    ]
-    if not helper_import:
-        header_parts.append("BASE_URL = os.getenv('API_BASE_URL', 'http://localhost:8000').rstrip('/')")
 
     module_code = (
-        "\n".join(header_parts)
-        + "\n\n\n"
-        + f"class {container}:\n"
-        + f"{method_body}\n"
+        f'"""AI-Generated QA API Suite for {project} (App PR #{app_pr_number})."""\n'
+        "from dataclasses import dataclass, field\n"
+        "import pytest\n"
+        f"{helper_import}\n\n\n"
+        "@dataclass\n"
+        "class _CreatedJobRecord:\n"
+        "    table: str\n"
+        "    job_id: int\n"
+        "    target_table: str | None = None\n"
+        "    company: str | None = None\n"
+        "    position: str | None = None\n\n\n"
+        "class _JobCleanupTracker:\n"
+        "    def __init__(self, client: JobsApiClient) -> None:\n"
+        "        self._client = client\n"
+        "        self._records: list[_CreatedJobRecord] = field(default_factory=list) if False else []\n\n"
+        "    def track(self, table: str, job_id: int, target_table: str | None = None, company: str | None = None, position: str | None = None) -> None:\n"
+        "        self._records.append(_CreatedJobRecord(table=table, job_id=job_id, target_table=target_table, company=company, position=position))\n\n"
+        "    def cleanup(self) -> None:\n"
+        "        for rec in self._records:\n"
+        "            self._client.delete_job(rec.table, rec.job_id)\n"
+        "            if rec.target_table and rec.company and rec.position:\n"
+        "                listed = self._client.get_jobs(rec.target_table)\n"
+        "                if status.ok(listed.status_code):\n"
+        "                    for item in listed.json().get('items', []):\n"
+        "                        if item.get('company') == rec.company and item.get('position') == rec.position:\n"
+        "                            self._client.delete_job(rec.target_table, item['id'])\n\n\n"
+        "@pytest.fixture\n"
+        "def api_client() -> JobsApiClient:\n"
+        "    return JobsApiClient()\n\n\n"
+        "@pytest.fixture\n"
+        "def job_tracker(api_client: JobsApiClient):\n"
+        "    tracker = _JobCleanupTracker(api_client)\n"
+        "    yield tracker\n"
+        "    tracker.cleanup()\n\n\n"
+        f"class {container}:\n"
+        f"{method_body}\n"
     )
     target_path.write_text(module_code, encoding="utf-8")
     touched_files.append(target_rel)
