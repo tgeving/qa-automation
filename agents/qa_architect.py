@@ -212,6 +212,14 @@ def decide_placement(
                     best_score = score
                     best_suite = suite
 
+            if not best_suite and suites:
+                ui_core_tokens = {"modal", "form", "date", "table", "bucket", "edit", "add", "job", "row", "column"}
+                if ac_tokens & ui_core_tokens:
+                    best_suite = next(
+                        (s for s in suites if "jobtracker" in s["file"].lower()),
+                        suites[0],
+                    )
+
             if best_suite:
                 matching_test = next(
                     (t for t in best_suite["tests"] if len(ac_tokens & _tokenize(t)) >= 2),
