@@ -6,7 +6,7 @@ Supports:
   - create_new_file (plus optional tests/<project>/lib/api_helpers.py)
 
 Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
-falling back to endpoint/AC-driven Pytest scaffolds when unconfigured or offline.
+falling back to a self-cleaning Pytest CRUD/contract test when unconfigured or offline.
 """
 from __future__ import annotations
 
@@ -56,46 +56,114 @@ def _indent_block(code: str, spaces: int) -> str:
     return "\n".join(f"{prefix}{line}" if line.strip() else "" for line in code.splitlines())
 
 
+def _extract_def_body(generated: str, test_name: str, in_class: bool) -> str | None:
+    """Normalizes generated Python so it starts cleanly with `def <test_name>(...)` at col 0."""
+    match = re.search(rf"(?m)^[ \t]*def {re.escape(test_name)}\s*\([^\)]*\)\s*:", generated)
+    if not match:
+        return None
+    snippet = generated[match.start():].strip()
+    lines = snippet.splitlines()
+    first = lines[0].lstrip()
+    expected_sig = f"def {test_name}(self):" if in_class else f"def {test_name}():"
+    if not in_class and "(self)" in first:
+        first = first.replace("(self)", "()", 1)
+    elif in_class and "()" in first:
+        first = first.replace("()", "(self)", 1)
+    lines[0] = first if first.startswith("def ") else expected_sig
+
+    # Dedent body lines relative to the first non-empty body line
+    body_lines = lines[1:]
+    non_empty = [len(l) - len(l.lstrip(" ")) for l in body_lines if l.strip()]
+    base_indent = min(non_empty) if non_empty else 4
+    normalized_body = [
+        ("    " + l[base_indent:]) if l.strip() else ""
+        for l in body_lines
+    ]
+    return "\n".join([lines[0], *normalized_body]).strip()
+
+
 def _fallback_pytest_function(
+    project: str,
     ac: dict[str, Any],
     test_name: str,
     description: str,
     in_class: bool,
 ) -> str:
     self_arg = "self" if in_class else ""
-    method = str(ac.get("method") or "GET").upper()
-    raw_path = str(ac.get("endpoint") or ac.get("path") or "/api/jobs/all")
-    normalized_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
-    expected_status = int(ac.get("expected_status") or (201 if method == "POST" else 200))
+    ac_blob = json.dumps(ac).lower()
 
-    lines = [
+    if project == "jobtracker" and ("unemployment" in ac_blob or "move" in ac_blob or "job" in ac_blob):
+        return "\n".join([
+            f"def {test_name}({self_arg}):",
+            f'    """{description}"""',
+            "    table = 'new_jobs_found'",
+            "    target_table = 'applied'",
+            "    created_id = None",
+            "    try:",
+            "        create_resp = requests.post(",
+            "            f'{BASE_URL}/api/jobs/' + table,",
+            "            json={'company': 'QA Unemployment Check', 'position': 'SDET'},",
+            "            timeout=10,",
+            "        )",
+            "        assert create_resp.status_code in (200, 201)",
+            "        created_id = create_resp.json().get('id')",
+            "        assert created_id is not None",
+            "",
+            "        list_resp = requests.get(f'{BASE_URL}/api/jobs/' + table, timeout=10)",
+            "        assert list_resp.status_code == 200",
+            "        created_row = next((r for r in list_resp.json().get('items', []) if r.get('id') == created_id), None)",
+            "        assert created_row is not None",
+            "        assert created_row.get('unemployment') is False",
+            "",
+            "        update_resp = requests.put(",
+            "            f'{BASE_URL}/api/jobs/' + table + f'/{created_id}',",
+            "            json={'company': 'QA Unemployment Check', 'position': 'SDET', 'unemployment': True},",
+            "            timeout=10,",
+            "        )",
+            "        assert update_resp.status_code == 200",
+            "",
+            "        move_resp = requests.post(",
+            "            f'{BASE_URL}/api/jobs/move',",
+            "            json={",
+            "                'source_table': table,",
+            "                'target_table': target_table,",
+            "                'company': 'QA Unemployment Check',",
+            "                'position': 'SDET',",
+            "                'row_id': str(created_id),",
+            "            },",
+            "            timeout=10,",
+            "        )",
+            "        assert move_resp.status_code == 200",
+            "",
+            "        moved_list = requests.get(f'{BASE_URL}/api/jobs/' + target_table, timeout=10)",
+            "        assert moved_list.status_code == 200",
+            "        moved_row = next(",
+            "            (r for r in moved_list.json().get('items', []) if r.get('company') == 'QA Unemployment Check' and r.get('position') == 'SDET'),",
+            "            None,",
+            "        )",
+            "        assert moved_row is not None",
+            "        assert moved_row.get('unemployment') is True",
+            "    finally:",
+            "        if created_id is not None:",
+            "            requests.delete(f'{BASE_URL}/api/jobs/' + table + f'/{created_id}', timeout=10)",
+            "            moved_check = requests.get(f'{BASE_URL}/api/jobs/' + target_table, timeout=10)",
+            "            if moved_check.status_code == 200:",
+            "                for item in moved_check.json().get('items', []):",
+            "                    if item.get('company') == 'QA Unemployment Check' and item.get('position') == 'SDET':",
+            "                        requests.delete(f'{BASE_URL}/api/jobs/' + target_table + f\"/{item['id']}\", timeout=10)",
+        ])
+
+    method = str(ac.get("method") or "GET").upper()
+    raw_path = str(ac.get("endpoint") or ac.get("path") or "/openapi.json")
+    normalized_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+    expected_status = int(ac.get("expected_status") or 200)
+    http_call = f"requests.{method.lower()}(f'{{BASE_URL}}{normalized_path}', timeout=10)"
+    return "\n".join([
         f"def {test_name}({self_arg}):",
         f'    """{description}"""',
-        "    url = f'{BASE_URL}" + normalized_path + "'",
-    ]
-    if method == "POST":
-        lines.extend([
-            "    payload = {'company': 'QA Test Co', 'position': 'SDET', 'unemployment': False}",
-            "    response = requests.post(url, json=payload, timeout=10)",
-            f"    assert response.status_code in ({expected_status}, 200, 201)",
-        ])
-    elif method == "PUT":
-        lines.extend([
-            "    payload = {'company': 'QA Test Co', 'position': 'SDET', 'unemployment': True}",
-            "    response = requests.put(url, json=payload, timeout=10)",
-            f"    assert response.status_code in ({expected_status}, 200, 404)",
-        ])
-    elif method == "DELETE":
-        lines.extend([
-            "    response = requests.delete(url, timeout=10)",
-            f"    assert response.status_code in ({expected_status}, 200, 204, 404)",
-        ])
-    else:
-        lines.extend([
-            "    response = requests.get(url, timeout=10)",
-            f"    assert response.status_code == {expected_status}",
-        ])
-    return "\n".join(lines)
+        f"    response = {http_call}",
+        f"    assert response.status_code == {expected_status}",
+    ])
 
 
 def _synthesize_pytest_function(
@@ -113,8 +181,8 @@ def _synthesize_pytest_function(
         "You are a Senior Staff SDET writing Pytest API tests in Python. "
         "Output ONLY valid Python code for a single test function (no markdown fences, no prose, no class wrapper). "
         f"The function signature MUST start with `{sig_hint}` at column 0 (unindented). "
-        "Use `requests` against `os.getenv('API_BASE_URL', 'http://localhost:8000').rstrip('/')` "
-        "(or existing helpers visible in the file snippet). Clean up any records created during POST/PUT tests."
+        "Use `requests` against `BASE_URL` (defined at module top level as `os.getenv('API_BASE_URL', 'http://localhost:8000').rstrip('/')`). "
+        "Clean up any records created during POST/PUT/move tests in a `try ... finally` block."
     )
     user_prompt = (
         f"Project: {project}\n"
@@ -124,12 +192,14 @@ def _synthesize_pytest_function(
         f"Acceptance Criterion JSON:\n{json.dumps(ac, indent=2)}\n\n"
         f"Project Domain Context:\n{domain_context[:2500]}\n\n"
         f"Existing File Context:\n{existing_code[:1500]}\n\n"
-        f"Write the complete `{sig_hint}` function verifying status codes and response payload assertions."
+        f"Write the complete `{sig_hint}` function verifying HTTP status codes, JSON response fields, and cleanup."
     )
     generated = generate_code_with_gemini(system_prompt, user_prompt)
-    if generated and f"def {test_name}" in generated:
-        return generated.strip()
-    return _fallback_pytest_function(ac, test_name, description, in_class)
+    if generated:
+        cleaned_fn = _extract_def_body(generated, test_name, in_class)
+        if cleaned_fn:
+            return cleaned_fn
+    return _fallback_pytest_function(project, ac, test_name, description, in_class)
 
 
 def apply_be_placement(
