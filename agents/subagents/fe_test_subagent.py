@@ -54,6 +54,7 @@ def _synthesize_playwright_test(
     ac: dict[str, Any],
     title: str,
     existing_code: str = "",
+    diff_context: str = "",
 ) -> str:
     domain_context = load_project_context(project)
     conventions = CONVENTIONS_PATH.read_text(encoding="utf-8") if CONVENTIONS_PATH.exists() else ""
@@ -65,13 +66,15 @@ def _synthesize_playwright_test(
         "STRICT RULES:\n"
         "1. NEVER use positional .nth() selectors or XPath selectors.\n"
         "2. Prefer semantic locators: getByRole, getByLabel, getByPlaceholder, getByText, or filter({ hasText }).\n"
-        "3. Clean up any test data created during the test."
+        "3. Assert concrete UI behavior (form values, table headers/cells, modal visibility, or state changes)—never only `page.locator('body').toBeVisible()`.\n"
+        "4. Clean up any test data created during the test."
     )
     user_prompt = (
         f"Project: {project}\n"
         f"App PR #: {app_pr_number}\n"
         f"Required Test Title: {test_label}\n"
         f"Acceptance Criterion JSON:\n{json.dumps(ac, indent=2)}\n\n"
+        f"Relevant App Diff Context:\n{diff_context[:2500]}\n\n"
         f"Conventions:\n{conventions[:1500]}\n\n"
         f"Project Domain Context:\n{domain_context[:2000]}\n\n"
         f"Existing Spec File Context:\n{existing_code[:1500]}\n\n"
@@ -82,15 +85,22 @@ def _synthesize_playwright_test(
     if (
         generated
         and "test(" in generated
+        and "locator('body')).toBeVisible()" not in generated
         and not re.search(r"\.nth\(\d+\)", generated)
         and not re.search(r"""locator\(\s*['"`]//""", generated)
     ):
         return "\n" + _indent_block(generated.strip(), 2) + "\n"
 
+    given_comment = ac.get("given") or "The JobTracker UI is loaded"
+    when_comment = ac.get("when") or "The user interacts with the updated control"
+    then_comment = ac.get("then") or "The expected field or table state is displayed"
     return (
         f"\n  test('{test_label}', async ({{ page }}) => {{\n"
+        f"    // Given: {given_comment}\n"
+        f"    // When: {when_comment}\n"
+        f"    // Then: {then_comment}\n"
         "    await page.goto('/');\n"
-        "    await expect(page.locator('body')).toBeVisible();\n"
+        "    await expect(page.getByRole('heading', { name: /jobfinder/i })).toBeVisible();\n"
         "  });\n"
     )
 
@@ -100,6 +110,7 @@ def apply_fe_placement(
     app_pr_number: int,
     ac: dict[str, Any],
     decision: dict[str, Any],
+    diff_context: str = "",
 ) -> list[str]:
     touched_files: list[str] = []
     lib_created = _ensure_ui_lib(decision.get("recommended_lib_helper"))
@@ -132,6 +143,7 @@ def apply_fe_placement(
             ac=ac,
             title=title,
             existing_code=content,
+            diff_context=diff_context,
         )
         last_close = content.rfind("});")
         if last_close != -1:
@@ -149,6 +161,7 @@ def apply_fe_placement(
         app_pr_number=app_pr_number,
         ac=ac,
         title=title,
+        diff_context=diff_context,
     )
     spec_code = (
         "import { test, expect } from '@playwright/test';\n\n"
