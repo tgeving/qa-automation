@@ -6,7 +6,7 @@ Supports:
   - create_new_file (plus optional tests/<project>/lib/api_helpers.py)
 
 Uses Gemini API (via llm_client.generate_code_with_gemini) when GEMINI_API_KEY is set,
-falling back cleanly to deterministic Pytest scaffolds when unconfigured or offline.
+falling back to endpoint/AC-driven Pytest scaffolds when unconfigured or offline.
 """
 from __future__ import annotations
 
@@ -43,8 +43,7 @@ def _ensure_lib_helper(helper_rel_path: str | None) -> str | None:
             init_file.write_text("", encoding="utf-8")
         helper_path.write_text(
             '"""Shared API test helpers."""\n'
-            "import os\n"
-            "import requests\n\n"
+            "import os\n\n"
             "def get_base_url(default: str = 'http://localhost:8000') -> str:\n"
             "    return os.getenv('API_BASE_URL', default).rstrip('/')\n",
             encoding="utf-8",
@@ -57,6 +56,48 @@ def _indent_block(code: str, spaces: int) -> str:
     return "\n".join(f"{prefix}{line}" if line.strip() else "" for line in code.splitlines())
 
 
+def _fallback_pytest_function(
+    ac: dict[str, Any],
+    test_name: str,
+    description: str,
+    in_class: bool,
+) -> str:
+    self_arg = "self" if in_class else ""
+    method = str(ac.get("method") or "GET").upper()
+    raw_path = str(ac.get("endpoint") or ac.get("path") or "/api/jobs/all")
+    normalized_path = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+    expected_status = int(ac.get("expected_status") or (201 if method == "POST" else 200))
+
+    lines = [
+        f"def {test_name}({self_arg}):",
+        f'    """{description}"""',
+        "    url = f'{BASE_URL}" + normalized_path + "'",
+    ]
+    if method == "POST":
+        lines.extend([
+            "    payload = {'company': 'QA Test Co', 'position': 'SDET', 'unemployment': False}",
+            "    response = requests.post(url, json=payload, timeout=10)",
+            f"    assert response.status_code in ({expected_status}, 200, 201)",
+        ])
+    elif method == "PUT":
+        lines.extend([
+            "    payload = {'company': 'QA Test Co', 'position': 'SDET', 'unemployment': True}",
+            "    response = requests.put(url, json=payload, timeout=10)",
+            f"    assert response.status_code in ({expected_status}, 200, 404)",
+        ])
+    elif method == "DELETE":
+        lines.extend([
+            "    response = requests.delete(url, timeout=10)",
+            f"    assert response.status_code in ({expected_status}, 200, 204, 404)",
+        ])
+    else:
+        lines.extend([
+            "    response = requests.get(url, timeout=10)",
+            f"    assert response.status_code == {expected_status}",
+        ])
+    return "\n".join(lines)
+
+
 def _synthesize_pytest_function(
     project: str,
     app_pr_number: int,
@@ -65,7 +106,7 @@ def _synthesize_pytest_function(
     description: str,
     in_class: bool,
     existing_code: str = "",
-) -> str | None:
+) -> str:
     domain_context = load_project_context(project)
     sig_hint = f"def {test_name}(self):" if in_class else f"def {test_name}():"
     system_prompt = (
@@ -86,9 +127,9 @@ def _synthesize_pytest_function(
         f"Write the complete `{sig_hint}` function verifying status codes and response payload assertions."
     )
     generated = generate_code_with_gemini(system_prompt, user_prompt)
-    if not generated or f"def {test_name}" not in generated:
-        return None
-    return generated.strip()
+    if generated and f"def {test_name}" in generated:
+        return generated.strip()
+    return _fallback_pytest_function(ac, test_name, description, in_class)
 
 
 def apply_be_placement(
@@ -124,7 +165,7 @@ def apply_be_placement(
         content = target_path.read_text(encoding="utf-8")
         container = decision.get("target_container")
         in_class = bool(container and f"class {container}" in content)
-        llm_fn = _synthesize_pytest_function(
+        fn_code = _synthesize_pytest_function(
             project=project,
             app_pr_number=app_pr_number,
             ac=ac,
@@ -135,25 +176,10 @@ def apply_be_placement(
         )
 
         if in_class:
-            if llm_fn:
-                method_block = "\n" + _indent_block(llm_fn, 4) + "\n"
-            else:
-                method_block = (
-                    f"\n    def {test_name}(self):\n"
-                    f'        """[AI-Generated QA — App PR #{app_pr_number}] {description}"""\n'
-                    f"        # TODO: Implement assertions reusing existing class client/helpers\n"
-                    f"        assert True\n"
-                )
+            method_block = "\n" + _indent_block(fn_code, 4) + "\n"
             content = content.rstrip() + "\n" + method_block
         else:
-            if llm_fn:
-                func_block = "\n\n" + llm_fn + "\n"
-            else:
-                func_block = (
-                    f"\n\ndef {test_name}():\n"
-                    f'    """[AI-Generated QA — App PR #{app_pr_number}] {description}"""\n'
-                    f"    assert True\n"
-                )
+            func_block = "\n\n" + fn_code + "\n"
             content = content.rstrip() + "\n" + func_block
 
         target_path.write_text(content, encoding="utf-8")
@@ -162,7 +188,7 @@ def apply_be_placement(
 
     # create_new_file
     container = decision.get("target_container") or "TestGeneratedApi"
-    llm_fn = _synthesize_pytest_function(
+    fn_code = _synthesize_pytest_function(
         project=project,
         app_pr_number=app_pr_number,
         ac=ac,
@@ -170,15 +196,7 @@ def apply_be_placement(
         description=description,
         in_class=True,
     )
-    if llm_fn:
-        method_body = _indent_block(llm_fn, 4)
-    else:
-        method_body = (
-            f"    def {test_name}(self):\n"
-            f'        """{description}"""\n'
-            "        response = requests.get(f'{BASE_URL}/openapi.json', timeout=10)\n"
-            "        assert response.status_code == 200"
-        )
+    method_body = _indent_block(fn_code, 4)
 
     module_code = (
         f'"""AI-Generated QA API Suite for {project} (App PR #{app_pr_number})."""\n'
