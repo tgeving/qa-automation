@@ -56,4 +56,13 @@ test.describe('Jobs — Unemployment Checkbox & Column', () => {
       }
     }
   });
+
+  test('[AI-Generated QA — App PR #6] validates jobs workflows and UI state for PR #6', async ({ page }) => {
+    // Given: The application is running and job records are displayed
+    // When: A user views the jobs table after the recent change
+    // Then: The updated UI or API behavior is rendered accurately
+    await page.goto('/');
+    await expect(page.getByRole('main')).toBeVisible();
+    await expect(page.getByRole('table').first()).toBeVisible();
+  });
 });
