@@ -73,7 +73,13 @@ def get_openapi_spec(openapi_url: str = "http://localhost:8000/openapi.json") ->
         return {}
 
 
-def build_be_dev_prompt(pr_number: int, diff_text: str, openapi_spec: dict) -> str:
+def build_be_dev_prompt(
+    pr_number: int,
+    diff_text: str,
+    openapi_spec: dict,
+    repo_slug: str = "tgeving/jobtracker-backend",
+    project_context_md: str = "",
+) -> str:
     role_instructions = Path("agents/prompts/be_dev_agent.md").read_text(encoding="utf-8")
     schema_text = Path("agents/schemas/acceptance_criteria.schema.json").read_text(encoding="utf-8")
     paths = list(openapi_spec.get("paths", {}).keys())
@@ -82,12 +88,16 @@ def build_be_dev_prompt(pr_number: int, diff_text: str, openapi_spec: dict) -> s
         role_instructions,
         "\nReturn ONLY valid JSON conforming to this schema:\n",
         schema_text,
-        f"\nRepository: jobtracker-backend\nPR Number: {pr_number}\n",
-        f"OpenAPI Paths Available: {paths}\n\n",
-        "Git Diff (backend):\n```diff\n",
+        f"\nRepository: {repo_slug}\nPR Number: {pr_number}\n",
+        f"OpenAPI Paths Available: {paths}\n",
+    ]
+    if project_context_md:
+        parts.extend(["\nProject Domain Context:\n", project_context_md[:3000], "\n"])
+    parts.extend([
+        "\nGit Diff (backend):\n```diff\n",
         diff_text[:12000],
         "\n```\n",
-    ]
+    ])
     return "".join(parts)
 
 
@@ -97,7 +107,11 @@ if __name__ == "__main__":
     parser.add_argument("--repo", type=str, default="tgeving/jobtracker-backend", help="GitHub owner/repo slug")
     parser.add_argument("--local-path", type=str, default="../jobtracker-backend", help="Path to local jobtracker-backend repo")
     parser.add_argument("--subdir", type=str, default=None, help="Optional subdirectory filter (e.g. 'backend' for monorepos)")
-    parser.add_argument( "--project", default=None, help="Target project context key (e.g. jobtracker, holiday_inventory). Auto-detected from --repo if omitted.")
+    parser.add_argument(
+        "--project",
+        default=None,
+        help="Target project context key (e.g. jobtracker, holiday_inventory). Auto-detected from --repo if omitted.",
+    )
     args = parser.parse_args()
 
     project_key = resolve_project(project=args.project, repo=getattr(args, "repo", None))
@@ -105,4 +119,12 @@ if __name__ == "__main__":
 
     diff = get_diff(args.repo, args.local_path, args.pr, subdir=args.subdir)
     spec = get_openapi_spec()
-    print(build_be_dev_prompt(int(args.pr or 0), diff, spec))
+    print(
+        build_be_dev_prompt(
+            int(args.pr or 0),
+            diff,
+            spec,
+            repo_slug=args.repo,
+            project_context_md=project_context_md,
+        )
+    )

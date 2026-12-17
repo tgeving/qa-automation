@@ -28,6 +28,15 @@ def _tokenize(text: str) -> set[str]:
     return tokens
 
 
+def _normalize_layer(ac: dict[str, Any]) -> str:
+    raw_layer = (ac.get("layer") or ("frontend" if ac.get("domain") == "frontend" else "backend")).strip().lower()
+    if raw_layer in {"backend", "api", "be"}:
+        return "backend"
+    if raw_layer in {"frontend", "e2e", "ui", "fe"}:
+        return "frontend"
+    return "backend"
+
+
 def index_python_suite(api_dir: Path) -> list[dict[str, Any]]:
     suites: list[dict[str, Any]] = []
     if not api_dir.exists():
@@ -131,7 +140,7 @@ def decide_placement(
     decisions: list[dict[str, Any]] = []
     for idx, ac in enumerate(acs, start=1):
         ac_id = ac.get("id") or f"AC-{idx}"
-        layer = ac.get("layer") or ("frontend" if ac.get("domain") == "frontend" else "backend")
+        layer = _normalize_layer(ac)
         summary = f"{ac.get('title', '')} {ac.get('description', '')} {ac.get('endpoint', '')} {ac.get('route', '')}"
         ac_tokens = _tokenize(summary)
 
