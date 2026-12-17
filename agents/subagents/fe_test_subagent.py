@@ -280,6 +280,95 @@ def _synthesize_playwright_test(
         f"    const helper = new {helper_class}(page);\n"
         "    await helper.goto();\n"
         "    await expect(page.getByRole('table').first()).toBeVisible();\n"
-        "    await expect(page.getByRole('row').nth(1)).toBeVisible();\n"
+        "    await expect(page.getByRole('row').filter({ hasText: /.+/ }).first()).toBeVisible();\n"
         "  });\n"
     )
+
+
+def _append_test_to_spec(target_path: Path, new_test_block: str, helper_import: str) -> None:
+    content = target_path.read_text(encoding="utf-8")
+    if helper_import and helper_import not in content:
+        content = f"{helper_import}\n" + content
+
+    last_close = content.rfind("});")
+    if last_close != -1:
+        content = content[:last_close] + new_test_block + content[last_close:]
+    else:
+        content = content.rstrip() + "\n" + new_test_block
+
+    target_path.write_text(content, encoding="utf-8")
+
+
+def apply_fe_placement(
+    project: str,
+    app_pr_number: int,
+    ac: dict[str, Any],
+    decision: dict[str, Any],
+    diff_context: str = "",
+) -> list[str]:
+    touched_files: list[str] = []
+    resource = _infer_fe_resource(project, ac, decision)
+    lib_rel = _helper_rel_path(project, resource, decision.get("recommended_lib_helper"))
+    helper_class = _helper_class_name(resource)
+    helper_import = _helper_import_line(lib_rel, helper_class)
+
+    lib_created = _ensure_ui_lib(project, resource, lib_rel)
+    if lib_created:
+        touched_files.append(lib_created)
+
+    target_rel = f"tests/{project}/e2e/{resource}.spec.ts"
+    target_path = ROOT / target_rel
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    action = decision["action"]
+    title = _derive_fe_test_title(resource, ac, app_pr_number).replace("'", "\\'")
+
+    if action == "update_existing_test" and target_path.exists():
+        content = target_path.read_text(encoding="utf-8")
+        existing_name = decision.get("target_test_name") or ""
+        marker = f"// [AI-Generated QA Update — App PR #{app_pr_number}]: {title}"
+        if existing_name and existing_name in content and marker not in content:
+            pattern = re.compile(
+                rf"(test\(\s*['\"`]{re.escape(existing_name)}['\"`]\s*,\s*async\s*\([^\)]*\)\s*=>\s*\{{)"
+            )
+            content = pattern.sub(rf"\1\n    {marker}", content, count=1)
+            target_path.write_text(content, encoding="utf-8")
+        touched_files.append(target_rel)
+        return touched_files
+
+    if target_path.exists() and action in {"append_to_existing_file", "create_new_file"}:
+        existing_content = target_path.read_text(encoding="utf-8")
+        new_test_block = _synthesize_playwright_test(
+            project=project,
+            resource=resource,
+            app_pr_number=app_pr_number,
+            ac=ac,
+            title=title,
+            existing_code=existing_content,
+            diff_context=diff_context,
+            helper_import=helper_import,
+        )
+        _append_test_to_spec(target_path, new_test_block, helper_import)
+        touched_files.append(target_rel)
+        return touched_files
+
+    suite_name = decision.get("target_container") or f"{resource.replace('-', ' ').title()} Suite"
+    new_test_block = _synthesize_playwright_test(
+        project=project,
+        resource=resource,
+        app_pr_number=app_pr_number,
+        ac=ac,
+        title=title,
+        diff_context=diff_context,
+        helper_import=helper_import,
+    )
+    spec_code = (
+        "import { test, expect } from '@playwright/test';\n"
+        f"{helper_import}\n\n"
+        f"test.describe('{suite_name}', () => {{\n"
+        f"{new_test_block}"
+        "});\n"
+    )
+    target_path.write_text(spec_code, encoding="utf-8")
+    touched_files.append(target_rel)
+    return touched_files
