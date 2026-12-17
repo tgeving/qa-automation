@@ -104,8 +104,34 @@ def detect_changed_domains(
     return {"backend": has_be_markers, "frontend": has_fe_markers}
 
 
+def _extract_json_payload(raw_text: str) -> dict | list | None:
+    """Extracts JSON from model output even if wrapped in markdown code fences or prose."""
+    cleaned = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", raw_text.strip(), flags=re.IGNORECASE | re.MULTILINE)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    obj_match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+    if obj_match:
+        try:
+            return json.loads(obj_match.group(0))
+        except json.JSONDecodeError:
+            pass
+
+    arr_match = re.search(r"\[.*\]", cleaned, flags=re.DOTALL)
+    if arr_match:
+        try:
+            return json.loads(arr_match.group(0))
+        except json.JSONDecodeError:
+            pass
+
+    return None
+
+
 def _parse_acceptance_criteria(prompt_text: str, fallback_id_prefix: str, fallback_title: str) -> list[dict]:
     """Calls Gemini to generate structured JSON Acceptance Criteria from a dev agent prompt."""
+    default_layer = "e2e" if fallback_id_prefix == "FE" else "api"
     raw = generate_code_with_gemini(
         system_instruction=(
             "You are a senior QA & Dev agent. Return ONLY valid JSON matching the requested "
@@ -114,18 +140,24 @@ def _parse_acceptance_criteria(prompt_text: str, fallback_id_prefix: str, fallba
         user_prompt=prompt_text,
     )
     if raw:
-        try:
-            parsed = json.loads(raw)
-            acs = parsed.get("acceptance_criteria")
-            if isinstance(acs, list) and len(acs) > 0:
-                return acs
-        except json.JSONDecodeError:
-            pass
+        parsed = _extract_json_payload(raw)
+        acs = parsed.get("acceptance_criteria") if isinstance(parsed, dict) else parsed
+        if isinstance(acs, list) and len(acs) > 0:
+            normalized: list[dict] = []
+            for idx, item in enumerate(acs, start=1):
+                if isinstance(item, dict):
+                    ac_item = dict(item)
+                    ac_item.setdefault("id", f"{fallback_id_prefix}-{idx}")
+                    ac_item.setdefault("layer", default_layer)
+                    ac_item.setdefault("risk_level", "medium")
+                    normalized.append(ac_item)
+            if normalized:
+                return normalized
 
     return [
         {
             "id": f"{fallback_id_prefix}-1",
-            "layer": "e2e" if fallback_id_prefix == "FE" else "api",
+            "layer": default_layer,
             "title": fallback_title,
             "given": "The application is running and job records are displayed",
             "when": "A user views the jobs table after the recent change",
