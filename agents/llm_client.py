@@ -12,7 +12,7 @@ from typing import Any
 
 import requests
 
-DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 
 def _strip_code_fences(text: str) -> str:
@@ -36,7 +36,7 @@ def generate_code_with_gemini(
         print("[llm_client] GEMINI_API_KEY is not set; using deterministic fallback.", file=sys.stderr)
         return None
 
-    target_model = model or DEFAULT_GEMINI_MODEL
+    target_model = (model or DEFAULT_GEMINI_MODEL).strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{target_model}:generateContent"
 
     headers = {
@@ -69,7 +69,7 @@ def generate_code_with_gemini(
         )
         if resp.status_code != 200:
             print(
-                f"[llm_client] Gemini API returned HTTP {resp.status_code}: {resp.text[:300]}",
+                f"[llm_client] Gemini API ({target_model}) returned HTTP {resp.status_code}: {resp.text[:300]}",
                 file=sys.stderr,
             )
             return None
