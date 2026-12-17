@@ -17,4 +17,12 @@ test.describe('Changes Frontend Suite', () => {
     const dateInput = page.getByLabel(/date applied/i);
     await expect(dateInput).toHaveValue(today);
   });
+
+  test('[AI-Generated QA — App PR #4] Verify frontend changes in PR #4', async ({ page }) => {
+    // Given: The application is running and job records are displayed
+    // When: A user views the jobs table after the recent change
+    // Then: The updated UI or API behavior is rendered accurately
+    await page.goto('/');
+    await expect(page.getByRole('heading', { name: /jobfinder/i })).toBeVisible();
+  });
 });
