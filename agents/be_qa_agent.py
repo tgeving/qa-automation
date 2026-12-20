@@ -242,6 +242,190 @@ def resolve_authoritative_import(qa_repo: Path, target_file: Path) -> str:
     return "from tests.jobtracker.api.lib.jobs import Jobs"
 
 
+def _extract_defined_fixtures(conftest_path: Path) -> set[str]:
+    if not conftest_path.exists():
+        return set()
+    try:
+        tree = ast.parse(conftest_path.read_text(encoding="utf-8", errors="ignore"))
+    except SyntaxError:
+        return set()
+
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if (
+                    (isinstance(dec, ast.Attribute) and dec.attr == "fixture")
+                    or (isinstance(dec, ast.Name) and dec.id == "fixture")
+                    or (
+                        isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and dec.func.attr == "fixture"
+                    )
+                ):
+                    names.add(node.name)
+                    break
+    return names
+
+
+def _merge_conftest_imports(source: str, required_imports: list[str]) -> str:
+    lines = source.splitlines()
+    existing_norm = {
+        re.sub(r"\s+", " ", l.strip())
+        for l in lines
+        if l.strip().startswith(("import ", "from "))
+    }
+    missing = [
+        imp
+        for imp in required_imports
+        if re.sub(r"\s+", " ", imp.strip()) not in existing_norm
+    ]
+    if not missing:
+        return source if source.endswith("\n") else source + "\n"
+
+    insert_at = 0
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith(("import ", "from ")):
+            insert_at = idx + 1
+    updated_lines = lines[:insert_at] + missing + lines[insert_at:]
+    return "\n".join(updated_lines).rstrip() + "\n"
+
+
+def _ensure_conftest_fixtures(
+    conftest_path: Path,
+    fixtures: dict[str, tuple[list[str], str]],
+    dry_run: bool,
+) -> tuple[bool, str]:
+    """Create conftest_path if missing, or append only fixtures not already defined."""
+    existing_fixtures = _extract_defined_fixtures(conftest_path)
+    missing_items = [(name, spec) for name, spec in fixtures.items() if name not in existing_fixtures]
+
+    if not conftest_path.exists():
+        imports: list[str] = []
+        blocks: list[str] = []
+        for _, (imps, code) in missing_items:
+            for imp in imps:
+                if imp not in imports:
+                    imports.append(imp)
+            blocks.append(textwrap.dedent(code).strip())
+
+        content = "\n".join(imports) + "\n\n\n" + "\n\n\n".join(blocks) + "\n"
+        if dry_run:
+            return True, f"[DRY-RUN] Would create {conftest_path} with fixtures: {', '.join(fixtures.keys())}."
+
+        conftest_path.parent.mkdir(parents=True, exist_ok=True)
+        conftest_path.write_text(content, encoding="utf-8")
+        compile_res = subprocess.run(
+            ["python", "-m", "py_compile", str(conftest_path)],
+            capture_output=True,
+            text=True,
+        )
+        if compile_res.returncode != 0:
+            conftest_path.unlink(missing_ok=True)
+            return False, f"py_compile failed; removed {conftest_path}:\n{compile_res.stderr}"
+        return True, f"Created {conftest_path} with fixtures: {', '.join(fixtures.keys())}."
+
+    if not missing_items:
+        return True, f"Kept existing {conftest_path} (all required fixtures already present)."
+
+    original = conftest_path.read_text(encoding="utf-8")
+    needed_imports: list[str] = []
+    blocks_to_add: list[str] = []
+    for _, (imps, code) in missing_items:
+        needed_imports.extend(imps)
+        blocks_to_add.append(textwrap.dedent(code).strip())
+
+    updated = _merge_conftest_imports(original, needed_imports)
+    updated = updated.rstrip() + "\n\n\n" + "\n\n\n".join(blocks_to_add) + "\n"
+
+    if dry_run:
+        names = ", ".join(name for name, _ in missing_items)
+        return True, f"[DRY-RUN] Would append fixtures to {conftest_path}: {names}."
+
+    conftest_path.write_text(updated, encoding="utf-8")
+    compile_res = subprocess.run(
+        ["python", "-m", "py_compile", str(conftest_path)],
+        capture_output=True,
+        text=True,
+    )
+    if compile_res.returncode != 0:
+        conftest_path.write_text(original, encoding="utf-8")
+        return False, f"py_compile failed; rolled back {conftest_path}:\n{compile_res.stderr}"
+
+    names = ", ".join(name for name, _ in missing_items)
+    return True, f"Appended fixtures to {conftest_path}: {names}."
+
+
+def ensure_conftest_hierarchy(
+    qa_repo: Path,
+    target_file: Path,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    """Ensure global tests/conftest.py has session and project api/conftest.py has api_base_url."""
+    tests_root = qa_repo / "tests"
+    global_conftest = tests_root / "conftest.py"
+
+    rel_target = target_file.relative_to(qa_repo) if target_file.is_relative_to(qa_repo) else target_file
+    parts = rel_target.parts
+    if len(parts) >= 3 and parts[0] == "tests":
+        project_api_dir = qa_repo / parts[0] / parts[1] / parts[2]
+        project_name = parts[1].upper()
+    else:
+        project_api_dir = target_file.parent
+        project_name = "API"
+
+    project_conftest = project_api_dir / "conftest.py"
+    messages: list[str] = []
+
+    has_parent_session = False
+    cur = project_api_dir.parent
+    while cur == qa_repo or qa_repo in cur.parents:
+        if "session" in _extract_defined_fixtures(cur / "conftest.py"):
+            has_parent_session = True
+            break
+        if cur == qa_repo:
+            break
+        cur = cur.parent
+
+    if not has_parent_session:
+        global_fixtures = {
+            "session": (
+                ["from typing import Generator", "import pytest", "import requests"],
+                """
+                @pytest.fixture
+                def session() -> Generator[requests.Session, None, None]:
+                    \"\"\"Shared HTTP session fixture inherited across test suites.\"\"\"
+                    with requests.Session() as http_session:
+                        yield http_session
+                """,
+            )
+        }
+        ok, msg = _ensure_conftest_fixtures(global_conftest, global_fixtures, dry_run=dry_run)
+        messages.append(msg)
+        if not ok:
+            return False, "\n".join(messages)
+
+    env_var = f"{project_name}_API_URL" if project_name != "API" else "API_BASE_URL"
+    project_fixtures = {
+        "api_base_url": (
+            ["import os", "import pytest"],
+            f"""
+            @pytest.fixture(scope="session")
+            def api_base_url() -> str:
+                \"\"\"Base URL for {project_name} API tests.\"\"\"
+                return os.getenv("{env_var}", os.getenv("JOBTRACKER_API_URL", "http://localhost:8000")).rstrip("/")
+            """,
+        )
+    }
+    ok, msg = _ensure_conftest_fixtures(project_conftest, project_fixtures, dry_run=dry_run)
+    messages.append(msg)
+    if not ok:
+        return False, "\n".join(messages)
+
+    return True, "\n".join(messages)
+
+
 def build_be_qa_prompt(
     repo: str,
     be_repo: Path,
@@ -289,9 +473,11 @@ def build_be_qa_prompt(
         "## Hard Convention Enforcement (Overrides Generic Pytest Habits)\n",
         "- Follow **QA Architect Agent** and **Repository Conventions (`agents/CONVENTIONS.md`)** verbatim.\n",
         f"- Use this EXACT import in test files: `{authoritative_import}`.\n",
-        "- ALL API library methods in `tests/jobtracker/api/lib/*.py` MUST support BOTH explicit field keyword arguments AND an optional `payload: dict | None = None` dict (e.g., `def create_job(self, table_name: str, company: str = ..., ..., payload: dict | None = None)`), building/merging the request dict internally when `payload` is omitted.\n",
+        "- ALL API library methods in `tests/jobtracker/api/lib/*.py` MUST use `self.base_url` everywhere (NEVER `BASE_URL`), use `self.session.<verb>(...)`, and support BOTH explicit field keyword arguments AND an optional `payload: dict | None = None` dict (e.g., `def create_job(self, table_name: str, company: str = ..., ..., payload: dict | None = None)`), building/merging the request dict internally when `payload` is omitted.\n",
         '- In standard tests, prefer passing explicit field keyword arguments directly to library methods (e.g., `jobs_client.create_job(table_name="applied", company="Beta Corp", position="QA Engineer", date_applied="2026-03-01", wfh="Remote", notes="Test job creation", job_link="https://example.com/beta", unemployment=False)`), and use `payload={...}` only when testing malformed/custom raw payload shapes.\n',
-        "- Do NOT annotate pytest fixture parameters like `session` with `Session` or `requests.Session` (use plain `session`).\n",
+        "- Do NOT annotate pytest fixture parameters like `session` with `Session`, `requests.Session`, or `Any` (use plain `session`).\n",
+        "- Always use `@pytest.fixture` (NEVER bare `@fixture`).\n",
+        "- Do NOT call unimported helper functions like `gen_company()` or `gen_job_title()`; use literal or unique test strings unless explicitly imported from an existing module in the snapshot.\n",
         "- Include ONLY imports that are actually used in the file; keep imports sorted and grouped.\n",
         "- Do NOT leave unused local variables inside any test method.\n",
         f"- Name the test class EXACTLY `{class_name}`.\n",
@@ -304,7 +490,7 @@ def build_be_qa_prompt(
         "- Do NOT use `httpx`, `requests.Session()`, inline `import requests`, or `base_url = os.getenv(...)` inside a `def test_*` method.\n",
         "- Do NOT write meta or reasoning comments inside generated code (keep comments short and factual).\n",
         "- Always use UPPERCASE `requests.codes` constants (`codes.OK`, `codes.CREATED`, `codes.BAD_REQUEST`, `codes.UNPROCESSABLE_ENTITY`, `codes.NOT_FOUND`).\n",
-        "- Never reference undefined globals (such as `VALID_TABLES`).\n",
+        "- Never reference undefined globals (such as `VALID_TABLES` or `BASE_URL`).\n",
         '- Do NOT generate any live `POST /api/scraper/run` test.\n\n',
         "## Verified Library Imports & Constructors\n",
         hints_text,
@@ -416,20 +602,20 @@ def call_qa_architect_review(
         "## Verified Library Imports & Constructors (USE THESE EXACTLY)\n"
         f"{hints_text}\n\n"
         "## Output Format (EXACTLY up to two fenced python blocks)\n"
-        "- ALWAYS output a FIRST fenced ` ```python ` block whose very first line is `# FILE: tests/jobtracker/api/lib/<file>.py` containing the `def <method>(self, ...):` methods that support BOTH explicit field keyword arguments AND an optional `payload: dict | None = None` dict (building `payload = {...}` internally when `payload is None`, or using `payload` directly when provided).\n"
+        "- ALWAYS output a FIRST fenced ` ```python ` block whose very first line is `# FILE: tests/jobtracker/api/lib/<file>.py` containing valid, runnable Python (`def <method>(self, ...):` methods — NO `...` placeholders) that use `self.base_url` everywhere (NEVER `BASE_URL`) and `self.session.<verb>(...)`, and support BOTH explicit field keyword arguments AND an optional `payload: dict | None = None` dict.\n"
         f"- Output a SECOND fenced ` ```python ` block whose very first line is `# FILE: {target_file.as_posix()}` containing:\n"
         "  1. AT MOST ONE module-level `@pytest.fixture` named `created_job` (no indentation) with an explicit return annotation (e.g., `-> Generator[dict, None, None]:`) and a short docstring describing exactly what it returns/yields, tearing down the created job after `yield`.\n"
         f"  2. Class `{class_name}` containing `def test_{file_stem}_<Method>_<name_of_test>(self, ...):` methods (ALWAYS include `self` as the first argument), each with a short one-line docstring describing what the test is validating.\n\n"
         "## Hard Rules\n"
         "1. NEVER hardcode endpoint strings like `f\"{BASE_URL}/api/jobs/...\"` or call `requests.post(...)` / `requests.get(...)` inside test methods.\n"
-        "2. Library methods in `tests/jobtracker/api/lib/*.py` MUST accept BOTH explicit field keyword arguments AND `payload: dict | None = None` (e.g. `def create_job(self, table_name: str, company: str = ..., ..., payload: dict | None = None)`). In standard tests, prefer passing explicit field keyword arguments directly to the library method; pass `payload={...}` only when testing custom/malformed payload dicts.\n"
+        "2. Library methods in `tests/jobtracker/api/lib/*.py` MUST use `self.base_url` everywhere (NEVER undefined `BASE_URL`), use `self.session.<verb>(...)`, and accept BOTH explicit field keyword arguments AND `payload: dict | None = None`.\n"
         "3. Keep ALL valid test methods from the draft (drop only live `/api/scraper/run` tests); do NOT drop tests just to shorten output.\n"
-        "4. Do NOT annotate `session` parameters with `Session` or `requests.Session`.\n"
+        "4. Do NOT annotate `session` parameters with `Session`, `requests.Session`, or `Any`. Always use `@pytest.fixture` (NEVER bare `@fixture`).\n"
         "5. Always read IDs from returned dicts (`created[\"id\"]`), NEVER invent attributes.\n"
         "6. NEVER use `httpx`, `requests.Session()`, or inline `import requests` / `base_url = ...` inside test methods.\n"
         "7. Do NOT write meta/reasoning comments in the code. Keep comments brief and factual.\n"
         "8. Always use UPPERCASE `requests.codes` constants (`codes.OK`, `codes.CREATED`, `codes.BAD_REQUEST`, `codes.UNPROCESSABLE_ENTITY`, `codes.NOT_FOUND`).\n"
-        "9. Remove ALL unused imports and ALL unused local variables inside test methods.\n\n"
+        "9. Remove ALL unused imports and ALL unused local variables inside test methods. Do NOT call unimported helper functions like `gen_company()` or `gen_job_title()`.\n\n"
         f"## QA Architect Spec (`{architect_doc_rel}`)\n"
         f"{architect_doc}\n\n"
         "## Repository Conventions (`agents/CONVENTIONS.md`)\n"
@@ -448,6 +634,25 @@ def call_qa_architect_review(
         return reviewed
     print("[WARN] QA Architect pass returned no Python code block; keeping original draft.")
     return audit_markdown
+
+
+def _normalize_library_snippet(snippet: str) -> str:
+    """Fix common LLM mistakes inside library methods: BASE_URL -> self.base_url and raw requests.* calls."""
+    fixed = re.sub(r"\{BASE_URL\}", "{self.base_url}", snippet)
+    fixed = re.sub(r"\bBASE_URL\b", "self.base_url", fixed)
+    fixed = re.sub(
+        r"\brequests\.(get|post|put|patch|delete|head|options)\(",
+        r"self.session.\1(",
+        fixed,
+    )
+    return fixed
+
+
+def _sanitize_library_source(source: str) -> str:
+    """Final safety sweep so library files never contain stray BASE_URL references."""
+    cleaned = re.sub(r"\{BASE_URL\}", "{self.base_url}", source)
+    cleaned = re.sub(r"\bBASE_URL\b", "self.base_url", cleaned)
+    return cleaned
 
 
 def _replace_or_append_class_methods(
@@ -500,6 +705,76 @@ def _replace_or_append_class_methods(
     return updated + "\n", replaced, appended
 
 
+def _ensure_library_imports(source: str) -> str:
+    """Ensure required stdlib/typing/requests imports are present and grouped cleanly."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return source
+
+    used_names: set[str] = set()
+    existing_imports: list[str] = []
+    import_line_nums: set[int] = set()
+
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            import_line_nums.add(node.lineno)
+            lines_slice = source.splitlines()[node.lineno - 1 : node.end_lineno or node.lineno]
+            existing_imports.append("\n".join(lines_slice).strip())
+        else:
+            for n in ast.walk(node):
+                if isinstance(n, ast.Name):
+                    used_names.add(n.id)
+                elif isinstance(n, ast.Attribute):
+                    root = n
+                    while isinstance(root, ast.Attribute):
+                        root = root.value
+                    if isinstance(root, ast.Name):
+                        used_names.add(root.id)
+
+    required_stdlib: list[str] = []
+    if "os" in used_names:
+        required_stdlib.append("import os")
+
+    typing_syms = [
+        sym for sym in ("Any", "Dict", "Generator", "List", "Optional", "Tuple")
+        if sym in used_names
+    ]
+    if typing_syms:
+        required_stdlib.append(f"from typing import {', '.join(typing_syms)}")
+
+    required_third_party: list[str] = []
+    if "requests" in used_names:
+        required_third_party.append("import requests")
+    if "Response" in used_names:
+        required_third_party.append("from requests import Response")
+    if "codes" in used_names:
+        required_third_party.append("from requests import codes")
+
+    merged_imports: list[str] = []
+    seen: set[str] = set()
+    for line in existing_imports + required_stdlib + required_third_party:
+        norm = re.sub(r"\s+", " ", line.strip())
+        if norm and norm not in seen:
+            seen.add(norm)
+            merged_imports.append(line.strip())
+
+    stdlib_mods = {"os", "sys", "json", "re", "typing", "pathlib"}
+    stdlib = sorted(l for l in merged_imports if l.split()[1].split(".")[0] in stdlib_mods)
+    third_party = sorted(l for l in merged_imports if l not in stdlib)
+
+    groups = [g for g in (stdlib, third_party) if g]
+    import_block = "\n\n".join("\n".join(g) for g in groups)
+
+    body_lines = [
+        line for idx, line in enumerate(source.splitlines(), start=1) if idx not in import_line_nums
+    ]
+    body = "\n".join(body_lines).lstrip("\n")
+    if import_block:
+        return f"{import_block}\n\n\n{body}\n"
+    return body + "\n"
+
+
 def _scaffold_library_file(target_lib: Path, snippets_by_name: dict[str, str]) -> str:
     """Create a new API library class file when the target library does not exist."""
     stem = target_lib.stem.lower()
@@ -515,7 +790,8 @@ def _scaffold_library_file(target_lib: Path, snippets_by_name: dict[str, str]) -
     )
     method_blocks = [textwrap.indent(src.strip(), "    ") for src in snippets_by_name.values()]
     body = textwrap.indent(init_block, "    ") + "\n\n" + "\n\n".join(method_blocks)
-    return f"import os\n\n\nclass {class_name}:\n{body}\n"
+    raw_source = f"import os\n\n\nclass {class_name}:\n{body}\n"
+    return _sanitize_library_source(_ensure_library_imports(raw_source))
 
 
 def apply_library_methods(
@@ -539,7 +815,8 @@ def apply_library_methods(
         try:
             tree = ast.parse(code)
         except SyntaxError as exc:
-            print(f"[WARN] Skipped library block #{idx} due to SyntaxError: {exc}")
+            preview = "\n".join(code.splitlines()[:8])
+            print(f"[WARN] Skipped library block #{idx} due to SyntaxError: {exc}\n{preview}")
             continue
 
         lines = code.splitlines()
@@ -553,7 +830,7 @@ def apply_library_methods(
                         snippet = textwrap.dedent(
                             "\n".join(lines[node.lineno - 1 : node.end_lineno or len(lines)])
                         )
-                        snippets_by_name[node.name] = snippet
+                        snippets_by_name[node.name] = _normalize_library_snippet(snippet)
                         handled_methods.add(node.name)
         else:
             for node in tree.body:
@@ -561,7 +838,7 @@ def apply_library_methods(
                     snippet = textwrap.dedent(
                         "\n".join(lines[node.lineno - 1 : node.end_lineno or len(lines)])
                     )
-                    snippets_by_name[node.name] = snippet
+                    snippets_by_name[node.name] = _normalize_library_snippet(snippet)
                     handled_methods.add(node.name)
 
         if not snippets_by_name:
@@ -594,11 +871,12 @@ def apply_library_methods(
         original = target_lib.read_text(encoding="utf-8")
         try:
             updated, replaced, appended = _replace_or_append_class_methods(original, snippets_by_name)
+            updated = _sanitize_library_source(_ensure_library_imports(updated))
         except SyntaxError as exc:
             messages.append(f"[WARN] Could not parse {target_lib.name} for method update: {exc}")
             continue
 
-        if replaced == 0 and appended == 0:
+        if updated == original:
             messages.append(f"No library changes needed in {rel_name}.")
             continue
 
@@ -670,7 +948,7 @@ def strip_unused_test_variables(method_src: str) -> str:
 
 
 def _strip_session_annotations(params: str) -> str:
-    """Remove `: Session` or `: requests.Session` annotations from pytest fixture/test params."""
+    """Remove `: Session`, `: requests.Session`, or `session: Any` annotations from pytest params."""
     if not params.strip():
         return ""
     cleaned_parts: list[str] = []
@@ -679,11 +957,25 @@ def _strip_session_annotations(params: str) -> str:
         if not p:
             continue
         p = re.sub(r"\s*:\s*(?:requests\.)?Session\b", "", p)
+        p = re.sub(r"\bsession\s*:\s*Any\b", "session", p)
         cleaned_parts.append(p)
     return ", ".join(cleaned_parts)
 
 
+def sanitize_undefined_generators(source: str) -> str:
+    """Replace unimported gen_company() / gen_job_title() calls with deterministic literals."""
+    replacements = {
+        r"\bgen_company\(\)": '"QA Test Corp"',
+        r"\bgen_job_title\(\)": '"QA Automation Engineer"',
+    }
+    cleaned = source
+    for pattern, literal in replacements.items():
+        cleaned = re.sub(pattern, literal, cleaned)
+    return cleaned
+
+
 def normalize_generated_method(dedented: str, raw_name: str, file_stem: str) -> str:
+    dedented = sanitize_undefined_generators(dedented)
     dedented = re.sub(
         r'^[ \t]*(?:import requests|import httpx|session\s*=\s*requests\.Session\(\)|client\s*=\s*httpx\.Client\([^\n]*\)|client\.close\(\)|base_url\s*=\s*os\.getenv\([^\n]+\))[ \t]*\n',
         "",
@@ -738,6 +1030,8 @@ def audit_method_conventions(method_src: str, known_lib_methods: set[str]) -> li
         issues.append("undefined VALID_TABLES reference")
     if "jobs.job_id" in method_src:
         issues.append('unverified jobs.job_id attribute (use created["id"])')
+    if re.search(r"\bgen_(?:company|job_title)\s*\(", method_src):
+        issues.append("unimported gen_* helper call")
     if re.search(r'["\'](?:\{BASE_URL\})?/api/', method_src):
         issues.append("hardcoded /api/... endpoint string in test method")
     if known_lib_methods:
@@ -746,6 +1040,42 @@ def audit_method_conventions(method_src: str, known_lib_methods: set[str]) -> li
         if unknown:
             issues.append(f"unverified library method(s): {', '.join(unknown)}")
     return issues
+
+
+def _method_fingerprint(source: str) -> str:
+    """Return a name- and docstring-independent AST fingerprint for duplicate detection."""
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return re.sub(r"\s+", " ", source.strip())
+    if tree.body and isinstance(tree.body[0], ast.FunctionDef):
+        func = tree.body[0]
+        func.name = "<test>"
+        if (
+            func.body
+            and isinstance(func.body[0], ast.Expr)
+            and isinstance(func.body[0].value, ast.Constant)
+            and isinstance(func.body[0].value.value, str)
+        ):
+            func.body = func.body[1:]
+    return ast.dump(tree)
+
+
+def _extract_existing_fingerprints(source: str) -> set[str]:
+    fingerprints: set[str] = set()
+    if not source.strip():
+        return fingerprints
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return fingerprints
+    lines = source.splitlines()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+            end = node.end_lineno or len(lines)
+            snippet = textwrap.dedent("\n".join(lines[node.lineno - 1 : end]))
+            fingerprints.add(_method_fingerprint(snippet))
+    return fingerprints
 
 
 def _unique_name(candidate: str, existing_names: set[str]) -> str:
@@ -760,9 +1090,11 @@ def _unique_name(candidate: str, existing_names: set[str]) -> str:
 def extract_fixtures_and_methods_from_blocks(
     blocks: list[str],
     existing_names: set[str],
+    existing_fingerprints: set[str],
     known_lib_methods: set[str],
     file_stem: str,
     strict_conventions: bool = False,
+    allow_duplicate_names: bool = False,
 ) -> tuple[list[str], list[str], int, int]:
     added_fixtures: list[str] = []
     added_methods: list[str] = []
@@ -771,7 +1103,7 @@ def extract_fixtures_and_methods_from_blocks(
 
     for idx, raw_code in enumerate(blocks, start=1):
         cleaned = re.sub(r"^\s*#\s*FILE:.*\n", "", raw_code, count=1)
-        code = textwrap.dedent(cleaned)
+        code = sanitize_undefined_generators(textwrap.dedent(cleaned))
         try:
             tree = ast.parse(code)
         except SyntaxError as exc:
@@ -795,11 +1127,15 @@ def extract_fixtures_and_methods_from_blocks(
                 fixture_src = textwrap.dedent("\n".join(lines[dec_start:end]))
                 fixture_lines = fixture_src.splitlines()
                 if fixture_lines:
-                    fixture_lines[0] = re.sub(
-                        r"^(def\s+[A-Za-z0-9_]+)\(([^)]*)\)",
-                        lambda m: f"{m.group(1)}({_strip_session_annotations(m.group(2))})",
-                        fixture_lines[0],
-                    )
+                    fixture_lines[0] = re.sub(r"^\s*@fixture\b", "@pytest.fixture", fixture_lines[0])
+                for i, line in enumerate(fixture_lines):
+                    if line.startswith("def "):
+                        fixture_lines[i] = re.sub(
+                            r"^(def\s+[A-Za-z0-9_]+)\(([^)]*)\)",
+                            lambda m: f"{m.group(1)}({_strip_session_annotations(m.group(2))})",
+                            line,
+                        )
+                        break
                 added_fixtures.append("\n".join(fixture_lines))
                 existing_names.add(node.name)
                 continue
@@ -812,7 +1148,23 @@ def extract_fixtures_and_methods_from_blocks(
                 total_found += 1
                 dedented = normalize_generated_method(textwrap.dedent(body_src), node.name, file_stem)
                 base_name = normalize_test_method_name(node.name, dedented, file_stem)
-                final_name = _unique_name(base_name, existing_names)
+                fingerprint = _method_fingerprint(dedented)
+
+                if fingerprint in existing_fingerprints:
+                    skipped_existing += 1
+                    print(f"[INFO] Skipped AST-duplicate test: {base_name}")
+                    continue
+
+                if base_name in existing_names and not allow_duplicate_names:
+                    skipped_existing += 1
+                    print(f"[INFO] Skipped duplicate test name: {base_name}")
+                    continue
+
+                final_name = (
+                    _unique_name(base_name, existing_names)
+                    if allow_duplicate_names
+                    else base_name
+                )
                 if final_name != base_name:
                     dedented = re.sub(
                         rf"^def\s+{re.escape(base_name)}\b",
@@ -834,6 +1186,7 @@ def extract_fixtures_and_methods_from_blocks(
                 indented = textwrap.indent(dedented, "    ")
                 added_methods.append(indented)
                 existing_names.add(final_name)
+                existing_fingerprints.add(fingerprint)
 
     return added_fixtures, added_methods, total_found, skipped_existing
 
@@ -887,11 +1240,39 @@ def optimize_file_imports(source: str) -> str:
                     if isinstance(root, ast.Name):
                         used_names.add(root.id)
 
-    has_fixture = "@pytest.fixture" in source
+    has_fixture = (
+        "@pytest.fixture" in source
+        or re.search(r"^\s*@fixture\b", source, flags=re.MULTILINE) is not None
+    )
+    has_test_class = re.search(r"^class\s+Test[A-Za-z0-9_]*\b", source, flags=re.MULTILINE) is not None
     kept_lines: list[str] = []
+    imported_names: set[str] = set()
     for _, line, aliases in import_entries:
-        if any(a in used_names for a in aliases) or (has_fixture and "pytest" in aliases):
+        if any(a in used_names for a in aliases) or ((has_fixture or has_test_class) and "pytest" in aliases):
             kept_lines.append(line)
+            imported_names.update(aliases)
+
+    if (has_fixture or has_test_class) and "pytest" not in imported_names:
+        kept_lines.append("import pytest")
+        imported_names.add("pytest")
+
+    typing_candidates = ("Any", "Dict", "Generator", "List", "Optional", "Tuple")
+    missing_typing = [sym for sym in typing_candidates if sym in used_names and sym not in imported_names]
+    if missing_typing:
+        existing_typing_idx = next(
+            (i for i, l in enumerate(kept_lines) if l.startswith("from typing import ")),
+            None,
+        )
+        if existing_typing_idx is not None:
+            existing_syms = [
+                s.strip()
+                for s in kept_lines[existing_typing_idx].split("from typing import ", 1)[1].split(",")
+                if s.strip()
+            ]
+            merged = sorted(set(existing_syms) | set(missing_typing))
+            kept_lines[existing_typing_idx] = f"from typing import {', '.join(merged)}"
+        else:
+            kept_lines.append(f"from typing import {', '.join(sorted(missing_typing))}")
 
     stdlib_mods = {"os", "sys", "json", "re", "typing", "pathlib"}
     stdlib = sorted(l for l in kept_lines if l.split()[1].split(".")[0] in stdlib_mods)
@@ -917,10 +1298,12 @@ def apply_be_tests_to_file(
     known_lib_methods: set[str],
     dry_run: bool = False,
     strict_conventions: bool = False,
+    allow_duplicate_names: bool = False,
 ) -> tuple[bool, str]:
     file_existed = target_file.exists()
     original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_names = set(re.findall(r"def ([A-Za-z0-9_]+)\s*\(", original))
+    existing_fingerprints = _extract_existing_fingerprints(original)
     authoritative_import = resolve_authoritative_import(qa_repo, target_file)
     file_stem = target_file_stem(target_file)
     class_name = derive_test_class_name(target_file)
@@ -928,9 +1311,11 @@ def apply_be_tests_to_file(
     new_fixtures, new_methods, total_found, skipped_existing = extract_fixtures_and_methods_from_blocks(
         test_blocks,
         existing_names,
+        existing_fingerprints,
         known_lib_methods,
         file_stem=file_stem,
         strict_conventions=strict_conventions,
+        allow_duplicate_names=allow_duplicate_names,
     )
     if not new_methods and not new_fixtures:
         if total_found == 0:
@@ -945,13 +1330,19 @@ def apply_be_tests_to_file(
     needs_requests = "requests.Session" in combined_text or "requests." in combined_text
     needs_base_url = "BASE_URL" in combined_text
     needs_generator = "Generator" in combined_text
+    needs_any = "Any" in combined_text
 
     if not file_existed:
         header_lines = []
         if needs_base_url:
             header_lines.append("import os")
+        typing_imports = []
+        if needs_any:
+            typing_imports.append("Any")
         if needs_generator:
-            header_lines.append("from typing import Generator")
+            typing_imports.append("Generator")
+        if typing_imports:
+            header_lines.append(f"from typing import {', '.join(typing_imports)}")
         header_lines.append("import pytest")
         if needs_requests:
             header_lines.append("import requests")
@@ -977,10 +1368,12 @@ def apply_be_tests_to_file(
             updated,
             flags=re.MULTILINE,
         )
-        if new_fixtures and "import pytest" not in updated:
+        if "import pytest" not in updated:
             updated = "import pytest\n" + updated
         if needs_generator and "Generator" not in updated:
             updated = "from typing import Generator\n" + updated
+        if needs_any and "Any" not in updated:
+            updated = "from typing import Any\n" + updated
         if needs_requests and not re.search(r"^import requests\b", updated, flags=re.MULTILINE):
             updated = "import requests\n" + updated
         if "from requests import codes" not in updated:
@@ -1007,7 +1400,7 @@ def apply_be_tests_to_file(
         verb = "create" if not file_existed else "update"
         return (
             True,
-            f"[DRY-RUN] Would {verb} {target_file} with {len(new_fixtures)} top-level fixture(s) and {len(new_methods)} test(s)",
+            f"[DRY-RUN] Would {verb} {target_file} with {len(new_fixtures)} top-level fixture(s) and {len(new_methods)} test(s) ({skipped_existing} duplicate(s) skipped)",
         )
 
     target_file.parent.mkdir(parents=True, exist_ok=True)
@@ -1025,7 +1418,11 @@ def apply_be_tests_to_file(
             target_file.unlink(missing_ok=True)
         return False, f"py_compile failed; rolled back {target_file}:\n{compile_res.stderr}"
 
-    return True, f"{action} {len(new_fixtures)} top-level fixture(s) and {len(new_methods)} test(s) in {target_file}"
+    return (
+        True,
+        f"{action} {len(new_fixtures)} top-level fixture(s) and {len(new_methods)} test(s) in {target_file} "
+        f"({skipped_existing} duplicate(s) skipped)",
+    )
 
 
 def main() -> None:
@@ -1044,6 +1441,7 @@ def main() -> None:
     parser.add_argument("--skip-llm", action="store_true", help="Reuse existing --out markdown file instead of calling Gemini.")
     parser.add_argument("--no-architect-review", action="store_true", help="Skip the QA Architect rewrite pass.")
     parser.add_argument("--strict-conventions", action="store_true", help="Skip any test method that triggers a convention warning.")
+    parser.add_argument("--allow-duplicate-names", action="store_true", help="Append _2/_3 suffixes instead of skipping duplicate test names.")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--apply", action="store_true", help="Patch existing library in tests/jobtracker/api/lib/ and append tests.")
     parser.add_argument("--apply-dry-run", action="store_true", help="Preview library & test changes without modifying files.")
@@ -1103,6 +1501,16 @@ def main() -> None:
                 reviewed_out.write_text(tests_markdown, encoding="utf-8")
                 print(f"Wrote QA Architect-reviewed output to {reviewed_out}")
 
+        conftest_ok, conftest_msg = ensure_conftest_hierarchy(
+            qa_repo=qa_repo,
+            target_file=target_path,
+            dry_run=args.apply_dry_run,
+        )
+        if conftest_msg:
+            print(conftest_msg)
+        if not conftest_ok:
+            raise SystemExit(1)
+
         lib_blocks, test_blocks = split_library_and_test_blocks(tests_markdown)
         lib_ok, lib_msg, updated_methods = apply_library_methods(
             qa_repo, lib_blocks, dry_run=args.apply_dry_run
@@ -1120,6 +1528,7 @@ def main() -> None:
             known_lib_methods=all_lib_methods,
             dry_run=args.apply_dry_run,
             strict_conventions=args.strict_conventions,
+            allow_duplicate_names=args.allow_duplicate_names,
         )
         print(msg)
         if not ok:

@@ -1,5 +1,7 @@
 import os
 
+from requests import Response
+
 
 class Jobs:
     def __init__(self, session, base_url: str | None = None) -> None:
@@ -8,25 +10,31 @@ class Jobs:
         self.status_code: int | None = None
 
 
-    def get_all_jobs(self) -> Response:
-        return requests.get(f"{self.base_url}/api/jobs/all")
+    def get_all_jobs(self, payload: dict | None = None) -> Response:
+        """Retrieve all tracked job applications across all pipeline stages."""
+        url = f"{self.base_url}/api/jobs/all"
+        return self.session.get(url, json=payload)
 
-    def get_jobs_by_table(self, table_name: str) -> Response:
-        return requests.get(f"{self.base_url}/api/jobs/{table_name}")
+    def get_jobs_by_table(self, table_name: str, payload: dict | None = None) -> Response:
+        """Retrieve job applications filtered by a specific pipeline stage bucket."""
+        url = f"{self.base_url}/api/jobs/{table_name}"
+        return self.session.get(url, json=payload)
 
     def create_job(
         self,
         table_name: str,
-        company: str = "Acme Corp",
+        company: str = "Test Corp",
         position: str = "Software Engineer",
         date_applied: str | None = "2026-03-01",
         wfh: str | None = "Remote",
-        notes: str | None = "Test notes",
-        job_link: str | None = "https://example.com",
+        notes: str | None = "Automated test notes",
+        job_link: str | None = "https://example.com/job",
         unemployment: bool = False,
         payload: dict | None = None,
     ) -> Response:
-        data = payload if payload is not None else {
+        """Create a new job application entry in the specified bucket."""
+        url = f"{self.base_url}/api/jobs/{table_name}"
+        body = payload if payload is not None else {
             "company": company,
             "position": position,
             "date_applied": date_applied,
@@ -35,7 +43,7 @@ class Jobs:
             "job_link": job_link,
             "unemployment": unemployment,
         }
-        return requests.post(f"{self.base_url}/api/jobs/{table_name}", json=data)
+        return self.session.post(url, json=body)
 
     def update_job(
         self,
@@ -45,12 +53,14 @@ class Jobs:
         position: str = "Senior Engineer",
         date_applied: str | None = "2026-03-02",
         wfh: str | None = "Hybrid",
-        notes: str | None = "Updated notes",
+        notes: str | None = "Updated test notes",
         job_link: str | None = "https://example.com/updated",
         unemployment: bool = True,
         payload: dict | None = None,
     ) -> Response:
-        data = payload if payload is not None else {
+        """Update an existing job application record."""
+        url = f"{self.base_url}/api/jobs/{table_name}/{job_id}"
+        body = payload if payload is not None else {
             "company": company,
             "position": position,
             "date_applied": date_applied,
@@ -59,10 +69,12 @@ class Jobs:
             "job_link": job_link,
             "unemployment": unemployment,
         }
-        return requests.put(f"{self.base_url}/api/jobs/{table_name}/{job_id}", json=data)
+        return self.session.put(url, json=body)
 
-    def delete_job(self, table_name: str, job_id: int) -> Response:
-        return requests.delete(f"{self.base_url}/api/jobs/{table_name}/{job_id}")
+    def delete_job(self, table_name: str, job_id: int, payload: dict | None = None) -> Response:
+        """Delete a job application record by ID."""
+        url = f"{self.base_url}/api/jobs/{table_name}/{job_id}"
+        return self.session.delete(url, json=payload)
 
     def move_job(
         self,
@@ -74,7 +86,9 @@ class Jobs:
         unemployment: bool = False,
         payload: dict | None = None,
     ) -> Response:
-        data = payload if payload is not None else {
+        """Move a job application between pipeline stage buckets."""
+        url = f"{self.base_url}/api/jobs/move"
+        body = payload if payload is not None else {
             "source_table": source_table,
             "target_table": target_table,
             "company": company,
@@ -82,8 +96,10 @@ class Jobs:
             "row_id": row_id,
             "unemployment": unemployment,
         }
-        return requests.post(f"{self.base_url}/api/jobs/move", json=data)
+        return self.session.post(url, json=body)
 
     def bulk_delete_jobs(self, table_name: str, ids: list[int], payload: dict | None = None) -> Response:
-        data = payload if payload is not None else {"ids": ids}
-        return requests.post(f"{self.base_url}/api/jobs/{table_name}/bulk-delete", json=data)
+        """Bulk delete multiple job records by ID array."""
+        url = f"{self.base_url}/api/jobs/{table_name}/bulk-delete"
+        body = payload if payload is not None else {"ids": ids}
+        return self.session.post(url, json=body)
