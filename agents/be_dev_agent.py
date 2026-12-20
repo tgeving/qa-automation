@@ -1,130 +1,269 @@
 import argparse
+import ast
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
+import urllib.error
 import urllib.request
-from project_context import resolve_project, load_project_context
 
 
-def filter_diff_by_subdir(diff_text: str, subdir: str | None) -> str:
-    if not subdir:
-        return diff_text
-    cleaned = subdir.strip("/")
-    if not cleaned:
-        return diff_text
-    sections = diff_text.split("diff --git ")
-    matched = [
-        "diff --git " + sec
-        for sec in sections[1:]
-        if f"a/{cleaned}/" in sec.splitlines()[0] or f"b/{cleaned}/" in sec.splitlines()[0]
-    ]
-    return "".join(matched)
+def load_env_file(env_path: Path) -> None:
+    """Load key=value pairs from .env without overriding existing env vars."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = val
 
 
-def get_diff(
-    repo_slug: str,
-    local_path: str | None,
-    pr_number: str | None,
-    subdir: str | None = None,
+def collect_files_snapshot(
+    root: Path,
+    max_files: int = 16,
+    max_chars_per_file: int = 10000,
+    max_total_chars: int = 45000,
+    include_exts: tuple[str, ...] = (".py", ".ts", ".tsx", ".sql", ".md", ".json"),
 ) -> str:
-    # Mode 1: Real GitHub PR diff directly via HTTPS (no gh CLI needed)
-    if pr_number:
-        url = f"https://github.com/{repo_slug}/pull/{pr_number}.diff"
-        req = urllib.request.Request(url, headers={"User-Agent": "jobtracker-qa-agent"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            full_diff = resp.read().decode("utf-8")
-        scoped = filter_diff_by_subdir(full_diff, subdir)
-        return scoped if scoped.strip() else full_diff
+    """Collect a capped snapshot of files under root."""
+    if not root.exists():
+        return f"(Directory not found: {root})"
 
-    # Mode 2: Local Git repo diff (optionally scoped to subdir)
-    if local_path:
-        repo_dir = Path(local_path).expanduser().resolve()
-        if not repo_dir.exists():
-            raise FileNotFoundError(f"Local repo not found at: {repo_dir}")
+    skip_dirs = {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "dist",
+        "build",
+        ".pytest_cache",
+        "playwright-report",
+        "test-results",
+    }
+    chunks: list[str] = []
+    total_chars = 0
+    file_count = 0
 
-        path_args = ["--", subdir.strip("/")] if subdir and subdir.strip("/") else []
+    for path in sorted(root.rglob("*")):
+        if file_count >= max_files or total_chars >= max_total_chars:
+            break
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if not path.is_file() or path.suffix.lower() not in include_exts:
+            continue
 
-        working_diff = subprocess.run(
-            ["git", "-C", str(repo_dir), "diff", "HEAD", *path_args],
-            capture_output=True,
-            text=True,
-        ).stdout
-        if working_diff.strip():
-            return working_diff
+        rel = path.relative_to(root)
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        if len(content) > max_chars_per_file:
+            content = content[:max_chars_per_file] + "\n... (truncated)"
 
-        commit_diff = subprocess.run(
-            ["git", "-C", str(repo_dir), "diff", "HEAD~1", "HEAD", *path_args],
-            capture_output=True,
-            text=True,
-        ).stdout
-        if commit_diff.strip():
-            return commit_diff
+        block = f"### File: `{rel}`\n```\n{content}\n```\n"
+        if total_chars + len(block) > max_total_chars:
+            remaining = max_total_chars - total_chars
+            if remaining > 200:
+                chunks.append(block[:remaining] + "\n... (snapshot capped)")
+            break
 
-    raise RuntimeError(
-        f"No PR number provided and no local git diff found for '{repo_slug}' (subdir={subdir or 'root'})."
+        chunks.append(block)
+        total_chars += len(block)
+        file_count += 1
+
+    return "\n".join(chunks) if chunks else "(No matching files found)"
+
+
+def read_optional_file(path: Path) -> str:
+    if not path.exists():
+        return f"(Not found: {path})"
+    return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def build_dev_qa_prompt(
+    repo: str,
+    qa_repo: Path,
+    tests_subdir: str,
+    target_file: str,
+) -> str:
+    master_doc = read_optional_file(qa_repo / "agents" / "prompts" / "qa_master.md")
+    conventions_doc = read_optional_file(qa_repo / "agents" / "CONVENTIONS.md")
+    inventory_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_inventory.json")
+    placement_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_placement_plan.json")
+    context_doc = read_optional_file(qa_repo / "agents" / "projects" / "jobtracker.md")
+
+    qa_snapshot = collect_files_snapshot(
+        qa_repo / tests_subdir,
+        max_files=16,
+        max_chars_per_file=8000,
+        max_total_chars=35000,
     )
 
-
-def get_openapi_spec(openapi_url: str = "http://localhost:8000/openapi.json") -> dict:
-    try:
-        with urllib.request.urlopen(openapi_url, timeout=3) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return {}
-
-
-def build_be_dev_prompt(
-    pr_number: int,
-    diff_text: str,
-    openapi_spec: dict,
-    repo_slug: str = "tgeving/jobtracker-backend",
-    project_context_md: str = "",
-) -> str:
-    role_instructions = Path("agents/prompts/be_dev_agent.md").read_text(encoding="utf-8")
-    schema_text = Path("agents/schemas/acceptance_criteria.schema.json").read_text(encoding="utf-8")
-    paths = list(openapi_spec.get("paths", {}).keys())
-
     parts = [
-        role_instructions,
-        "\nReturn ONLY valid JSON conforming to this schema:\n",
-        schema_text,
-        f"\nRepository: {repo_slug}\nPR Number: {pr_number}\n",
-        f"OpenAPI Paths Available: {paths}\n",
+        "# Role: Dev QA Agent\n\n",
+        f"Audit test harness code, fixtures, clients, and helper utilities for `{repo}` "
+        f"in `{tests_subdir}` (primary target: `{target_file}`).\n\n",
+        "## Required Output Structure\n",
+        "1. Coverage Matrix (Module / Helper | Existing Tests | Missing Cases | Priority)\n",
+        "2. Missing Test Specs (follow suite_placement_plan: update_existing | append | create_new_file)\n",
+        "3. Testability Notes & Risks\n\n",
+        "## Guardrails\n",
+        "- Prefer `append` / `update_existing` into existing test modules over creating duplicate files.\n",
+        "- Never invent unverified client methods or attributes.\n",
+        "- Always clean up created records in `try...finally` blocks.\n\n",
+        "## Reference: QA Master Agent\n",
+        master_doc,
+        "\n## Repository Conventions (`agents/CONVENTIONS.md`)\n",
+        conventions_doc,
+        "\n## Suite Inventory\n```json\n",
+        inventory_doc,
+        "\n```\n\n## Suite Placement Plan\n```json\n",
+        placement_doc,
+        "\n```\n\n## Project Domain Context\n",
+        context_doc,
+        "\n## Existing QA Suite Snapshot\n",
+        qa_snapshot,
     ]
-    if project_context_md:
-        parts.extend(["\nProject Domain Context:\n", project_context_md[:3000], "\n"])
-    parts.extend([
-        "\nGit Diff (backend):\n```diff\n",
-        diff_text[:12000],
-        "\n```\n",
-    ])
     return "".join(parts)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run BE Dev Agent against a local repo or GitHub PR.")
-    parser.add_argument("--pr", type=str, default=None, help="GitHub PR number")
-    parser.add_argument("--repo", type=str, default="tgeving/jobtracker-backend", help="GitHub owner/repo slug")
-    parser.add_argument("--local-path", type=str, default="../jobtracker-backend", help="Path to local jobtracker-backend repo")
-    parser.add_argument("--subdir", type=str, default=None, help="Optional subdirectory filter (e.g. 'backend' for monorepos)")
-    parser.add_argument(
-        "--project",
-        default=None,
-        help="Target project context key (e.g. jobtracker, holiday_inventory). Auto-detected from --repo if omitted.",
+def call_gemini_llm(prompt: str) -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Set GEMINI_API_KEY in your environment or .env file to run this agent.")
+
+    model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model}:generateContent?key={api_key}"
     )
+
+    payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    candidates = data.get("candidates", [])
+    if not candidates:
+        raise RuntimeError(f"Gemini returned no candidates: {data}")
+    parts = candidates[0].get("content", {}).get("parts", [])
+    return "\n".join(p.get("text", "") for p in parts if "text" in p).strip()
+
+
+def extract_python_blocks(markdown: str) -> list[str]:
+    return re.findall(r"```(?:python|py)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
+
+
+def extract_test_functions(blocks: list[str], existing_names: set[str]) -> list[str]:
+    added: list[str] = []
+    for code in blocks:
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            continue
+        lines = code.splitlines()
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                if node.name in existing_names:
+                    continue
+                start = node.lineno - 1
+                end = node.end_lineno or len(lines)
+                snippet = "\n".join(lines[start:end]).strip()
+                added.append(snippet)
+                existing_names.add(node.name)
+    return added
+
+
+def apply_dev_tests_to_file(
+    target_file: Path,
+    audit_markdown: str,
+    dry_run: bool = False,
+) -> tuple[bool, str]:
+    if not target_file.exists():
+        return False, f"Target test file not found: {target_file}"
+
+    original = target_file.read_text(encoding="utf-8")
+    existing_names = set(re.findall(r"def (test_[A-Za-z0-9_]+)\s*\(", original))
+
+    blocks = extract_python_blocks(audit_markdown)
+    new_tests = extract_test_functions(blocks, existing_names)
+    if not new_tests:
+        return False, "No new Python test_* functions found in audit output."
+
+    updated = original.rstrip() + "\n\n\n" + "\n\n\n".join(new_tests) + "\n"
+
+    if dry_run:
+        return True, f"[DRY-RUN] Would append {len(new_tests)} test(s) to {target_file}"
+
+    target_file.write_text(updated, encoding="utf-8")
+
+    compile_res = subprocess.run(
+        ["python", "-m", "py_compile", str(target_file)],
+        capture_output=True,
+        text=True,
+    )
+    if compile_res.returncode != 0:
+        target_file.write_text(original, encoding="utf-8")
+        return False, f"py_compile failed; rolled back {target_file}:\n{compile_res.stderr}"
+
+    return True, f"Appended {len(new_tests)} test(s) to {target_file}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Dev QA audit and test-application agent.")
+    parser.add_argument("--repo", default="tgeving/jobtracker-qa-automation")
+    parser.add_argument("--qa-repo", default=".")
+    parser.add_argument("--tests-subdir", default="tests/jobtracker")
+    parser.add_argument("--target-file", default="tests/jobtracker/api/test_jobs.py")
+    parser.add_argument("--out", default="")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--apply", action="store_true", help="Append generated tests into target file.")
+    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test insertion without modifying files.")
     args = parser.parse_args()
 
-    project_key = resolve_project(project=args.project, repo=getattr(args, "repo", None))
-    project_context_md = load_project_context(project_key)
+    qa_repo = Path(args.qa_repo).resolve()
+    load_env_file(qa_repo / ".env")
 
-    diff = get_diff(args.repo, args.local_path, args.pr, subdir=args.subdir)
-    spec = get_openapi_spec()
-    print(
-        build_be_dev_prompt(
-            int(args.pr or 0),
-            diff,
-            spec,
-            repo_slug=args.repo,
-            project_context_md=project_context_md,
-        )
+    prompt = build_dev_qa_prompt(
+        repo=args.repo,
+        qa_repo=qa_repo,
+        tests_subdir=args.tests_subdir,
+        target_file=args.target_file,
     )
+
+    if args.dry_run:
+        print(prompt)
+        return
+
+    markdown = call_gemini_llm(prompt)
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(markdown, encoding="utf-8")
+        print(f"Wrote audit to {out_path}")
+    else:
+        print(markdown)
+
+    if args.apply or args.apply_dry_run:
+        target_path = (qa_repo / args.target_file).resolve()
+        ok, msg = apply_dev_tests_to_file(target_path, markdown, dry_run=args.apply_dry_run)
+        print(msg)
+        if not ok:
+            raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

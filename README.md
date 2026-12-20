@@ -13,61 +13,39 @@ To keep application changes clearly separated from automated test authoring, the
 
 ## Complete Multi-Agent Architecture & Data Flow
 
-```mermaid
-flowchart TB
-    subgraph Upstream ["0. Upstream Requirements & KBA Store"]
-        PRD["Feature PRD / Spec"] --> PRDAgent["PRD Agent<br/>agents/prd_agent.py"]
-        KBA["Domain KBAs<br/>agents/knowledge_base/*.md"] --> PRDAgent
-        PRDAgent --> PRDReport["artifacts/prd_gap_report.md<br/>(Checks ACs, MVP, Migrations, Auth, Flags)"]
-    end
+flowchart TD
+    START([START]) --> PRD[0. Upstream: PRD / Spec + KBAs -> prd_agent.py -> prd_gap_report.md]
+    PRD --> ENTRY{PR / Diff or Codebase Audit?}
 
-    subgraph AppRepo ["1. App Repo (jobtracker / holiday_inventory)"]
-        AppPR["App PR #N or Local Diff"] --> ExistingCI["CI Regression Check<br/>Runs existing tests on qa-automation@main"]
-        AppPR --> MasterDev["Master Dev Agent<br/>agents/master_dev_agent.py<br/>+ project_context.py (m:m repo knowledge)"]
-        MasterDev --> BEDev["BE Dev Agent<br/>agents/be_dev_agent.py<br/>(FastAPI /openapi.json + DB/API diffs)"]
-        MasterDev --> FEDev["FE Dev Agent<br/>agents/fe_dev_agent.py<br/>(React / Vite / TS UI diffs)"]
-        BEDev --> DevHandoff["Dev Handoff Contract<br/>artifacts/&lt;project&gt;/dev_handoff.json<br/>+ dev_handoff_summary.md"]
-        FEDev --> DevHandoff
-    end
+    ENTRY -->|PR / Diff| CI[1. CI Regression Check on qa-automation@main]
+    CI --> MDEV[master_dev_agent.py + project_context.py]
+    MDEV --> BEDEV[be_dev_agent.py: API/DB diffs]
+    MDEV --> FEDEV[fe_dev_agent.py: UI diffs]
+    BEDEV --> HAND[dev_handoff.json + dev_handoff_summary.md]
+    FEDEV --> HAND
+    HAND --> QAA[2. qa_architect.py -> CONVENTIONS.md + suite_inventory.json + placement_plan.json]
+    QAA --> QAR[qa_agent.py -> BE / FE / Manual Sub-Agents + TEST_PLAN.md + qa_triage_report.json]
+    QAR --> QAPR[AI QA PR: ai-qa/project/app-pr-N]
 
-    subgraph QARepo ["2. QA Repo (tgeving/qa-automation)"]
-        DevHandoff --> QAArch["QA Architect Agent<br/>agents/qa_architect.py<br/>(AST-indexes api/, e2e/, lib/ &amp; CONVENTIONS.md)"]
-        QAArch --> Inventory["artifacts/&lt;project&gt;/suite_inventory.json"]
-        QAArch --> PlacementPlan["Suite Placement Plan<br/>artifacts/&lt;project&gt;/suite_placement_plan.json<br/>(update_existing | append | create_new_file)"]
+    ENTRY -->|Codebase Audit| AUDIT{BE or FE?}
+    AUDIT -->|BE| BEQA[be_qa_agent.py + be_qa_agent.md]
+    AUDIT -->|FE| FEQA[fe_qa_agent.py + fe_qa_agent.md]
+    BEQA --> LLM_CTX[Gemini LLM: Consult qa_architect.py conventions & suite inventory]
+    FEQA --> LLM_CTX
+    LLM_CTX --> LLM_GEN[Gemini LLM: Coverage Matrix .md + Missing Test Specs]
+    LLM_GEN --> BACK[Implement Missing Tests: api/*.py & e2e/*.spec.ts]
+    BACK --> QAPR
 
-        PlacementPlan --> QAAgent["QA Agent<br/>agents/qa_agent.py<br/>(Targeted Smoke vs. Full Regression Router)"]
-        QAAgent --> BESub["BE Test Sub-Agent<br/>tests/&lt;project&gt;/api/*.py"]
-        QAAgent --> FESub["FE Test Sub-Agent<br/>tests/&lt;project&gt;/e2e/*.spec.ts"]
-        QAAgent --> ManualSub["Manual Test Sub-Agent<br/>Non-Automatable Checklist"]
-        QAAgent --> TestPlan["Living Master Test Plan<br/>artifacts/&lt;project&gt;/TEST_PLAN.md<br/>(from test_plan_template.md)"]
-
-        BESub --> AIQAPR["AI-Generated QA PR<br/>branch: ai-qa/&lt;project&gt;/app-pr-N<br/>title: [AI-Generated QA][&lt;project&gt;] ...<br/>labels: ai-generated-qa, needs-human-review"]
-        FESub --> AIQAPR
-        ManualSub --> TriageReport["artifacts/&lt;project&gt;/qa_triage_report.json"]
-
-        AIQAPR --> HumanMerge["Human Review &amp; Merge to main"]
-    end
-
-    subgraph Orchestration ["3. QA Master Governance, CI Execution, Self-Heal & Alerting (agents/qa_master.py)"]
-        QAMaster["QA Master Orchestrator"] --> ConvGate["Convention Audit Gate<br/>(Blocks .nth(), XPath, bad naming)"]
-        ConvGate --> RunPytest["pytest tests/&lt;project&gt;/api -v"]
-        ConvGate --> RunPW["npx playwright test tests/&lt;project&gt;/e2e"]
-        RunPytest --> Classify{"Failure Classification"}
-        RunPW --> Classify
-        Classify -->|All Pass| Passed["PASSED"]
-        Classify -->|Locator / Schema Drift| SelfHeal["Self-Heal Pass via QA Agent<br/>&amp; Automatic Suite Rerun"]
-        SelfHeal --> Classify
-        Classify -->|App Regression / Unhealed Failure| Defect["APP_DEFECT_RELEASE_BLOCKED"]
-        Defect --> Notifier["Failure Notifier &amp; Escalator<br/>agents/notifier.py<br/>• Opens App Repo Defect Issue<br/>• Comments on App PR #N<br/>• Sends Slack/Discord Webhook<br/>• Writes artifacts/&lt;project&gt;/alerts.json"]
-        Passed --> Tracker["Issue Tracker Sync<br/>agents/issue_tracker.py<br/>(Jira API + tracking_tickets.json)"]
-        Notifier --> Tracker
-        Tracker --> MasterReport["artifacts/&lt;project&gt;/qa_master_report.json"]
-    end
-
-    PRDReport -.-> AppPR
-    HumanMerge -.-> ExistingCI
-    Notifier -.->|Notifies Dev Team| AppPR
-    QAAgent --> QAMaster
+    QAPR --> MERGE[Human Review & Merge to main]
+    MERGE --> GATE[3. qa_master.py -> Convention Gate]
+    GATE --> TESTS[pytest tests/api + playwright tests/e2e]
+    TESTS --> RES{All Pass?}
+    RES -->|Drift| HEAL[Self-Heal & Rerun]
+    HEAL --> TESTS
+    RES -->|Defect| NOT[RELEASE_BLOCKED -> notifier.py]
+    NOT --> TRK[issue_tracker.py -> qa_master_report.json]
+    RES -->|Pass| TRK
+    TRK --> STOP([END])
 ```
 
 ## Requirements & Prerequisites
