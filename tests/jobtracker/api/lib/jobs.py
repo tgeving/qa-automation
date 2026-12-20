@@ -1,149 +1,89 @@
-from requests import codes
+import os
 
 
 class Jobs:
-    def __init__(self, session):
-        """Initialize the GetBuckets instance with the base URL.
-        Args:
-            session (requests.Session): The session object to use for making API requests.
-        """
+    def __init__(self, session, base_url: str | None = None) -> None:
+        self.session = session
+        self.base_url = (base_url or os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")).rstrip("/")
+        self.status_code: int | None = None
 
 
-        self.base_url = 'http://localhost:8000'
-        self._jobs_url = f"{self.base_url}/api/jobs"
-        self._session = session
-        self._status_code = None
-        self._total_cnt = None
-        self._items = None
+    def get_all_jobs(self) -> Response:
+        return requests.get(f"{self.base_url}/api/jobs/all")
 
-    @property
-    def status_code(self):
-        """Return the status code of the response."""
-        return self._status_code
+    def get_jobs_by_table(self, table_name: str) -> Response:
+        return requests.get(f"{self.base_url}/api/jobs/{table_name}")
 
-    @property
-    def total_cnt(self):
-        """Return the total count of items in the response."""
-        return self._total_cnt
+    def create_job(
+        self,
+        table_name: str,
+        company: str = "Acme Corp",
+        position: str = "Software Engineer",
+        date_applied: str | None = "2026-03-01",
+        wfh: str | None = "Remote",
+        notes: str | None = "Test notes",
+        job_link: str | None = "https://example.com",
+        unemployment: bool = False,
+        payload: dict | None = None,
+    ) -> Response:
+        data = payload if payload is not None else {
+            "company": company,
+            "position": position,
+            "date_applied": date_applied,
+            "wfh": wfh,
+            "notes": notes,
+            "job_link": job_link,
+            "unemployment": unemployment,
+        }
+        return requests.post(f"{self.base_url}/api/jobs/{table_name}", json=data)
 
-    @property
-    def items(self):
-        """Return the items in the response."""
-        return self._items
+    def update_job(
+        self,
+        table_name: str,
+        job_id: int,
+        company: str = "Updated Corp",
+        position: str = "Senior Engineer",
+        date_applied: str | None = "2026-03-02",
+        wfh: str | None = "Hybrid",
+        notes: str | None = "Updated notes",
+        job_link: str | None = "https://example.com/updated",
+        unemployment: bool = True,
+        payload: dict | None = None,
+    ) -> Response:
+        data = payload if payload is not None else {
+            "company": company,
+            "position": position,
+            "date_applied": date_applied,
+            "wfh": wfh,
+            "notes": notes,
+            "job_link": job_link,
+            "unemployment": unemployment,
+        }
+        return requests.put(f"{self.base_url}/api/jobs/{table_name}/{job_id}", json=data)
 
-    def fetch_buckets(self, session=None, bucket=None):
-        """Fetch buckets from the API. If a specific bucket is provided, fetch that bucket
-        Args:
-            session (requests.Session, optional): The session object to use for making API requests. Defaults to self._session
-            bucket (str, optional): The specific bucket to fetch. Defaults to None. i.e 'applied, disappointed, withdrew, etc'
-        """
-        session = session or self._session
-        res = session.get(f"{self._jobs_url}/{bucket}")
-        self._status_code = res.status_code
+    def delete_job(self, table_name: str, job_id: int) -> Response:
+        return requests.delete(f"{self.base_url}/api/jobs/{table_name}/{job_id}")
 
-        if res.status_code == codes.ok:
-            jres = res.json()
-            self._items = jres['items']
-            self._total_cnt = jres['total']
-            return jres
+    def move_job(
+        self,
+        source_table: str,
+        target_table: str,
+        company: str,
+        position: str,
+        row_id: str,
+        unemployment: bool = False,
+        payload: dict | None = None,
+    ) -> Response:
+        data = payload if payload is not None else {
+            "source_table": source_table,
+            "target_table": target_table,
+            "company": company,
+            "position": position,
+            "row_id": row_id,
+            "unemployment": unemployment,
+        }
+        return requests.post(f"{self.base_url}/api/jobs/move", json=data)
 
-    def bulk_delete_jobs(self, table_name, ids, session=None):
-        """Bulk delete jobs from a specified table.
-        Args:
-            table_name (str): The name of the table/bucket.
-            ids (list): List of job IDs to delete.
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.post(f"{self._jobs_url}/{table_name}/bulk-delete", json={"ids": ids})
-        self._status_code = res.status_code
-        if res.status_code == codes.ok:
-            return res.json()
-        return res.json() if res.content else {}
-
-    def get_jobs_by_table(self, table_name, session=None):
-        """Fetch jobs by table name.
-        Args:
-            table_name (str): The name of the table/bucket.
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.get(f"{self._jobs_url}/{table_name}")
-        self._status_code = res.status_code
-        if res.status_code == codes.ok:
-            jres = res.json()
-            self._items = jres.get('items', [])
-            self._total_cnt = jres.get('total', 0)
-            return jres
-        return {}
-
-    def create_job(self, table_name, payload, session=None):
-        """Create a new job in the specified table.
-        Args:
-            table_name (str): The name of the table/bucket.
-            payload (dict): The job payload.
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.post(f"{self._jobs_url}/{table_name}", json=payload)
-        self._status_code = res.status_code
-        if res.status_code in (codes.ok, codes.created):
-            return res.json()
-        return res.json() if res.content else {}
-
-    def delete_job(self, table_name, job_id, session=None):
-        """Delete a job by ID from a specified table.
-        Args:
-            table_name (str): The name of the table/bucket.
-            job_id (int/str): The ID of the job to delete.
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.delete(f"{self._jobs_url}/{table_name}/{job_id}")
-        self._status_code = res.status_code
-        if res.status_code == codes.ok:
-            return res.json()
-        return res.json() if res.content else {}
-
-    def move_job(self, payload, session=None):
-        """Move a job between tables.
-        Args:
-            payload (dict): The move payload containing source_table, target_table, company, position, row_id.
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.post(f"{self._jobs_url}/move", json=payload)
-        self._status_code = res.status_code
-        if res.status_code == codes.ok:
-            return res.json()
-        return res.json() if res.content else {}
-
-    def update_job(self, table_name, job_id, payload, session=None):
-        """Update an existing job by ID in a specified table.
-        Args:
-            table_name (str): The name of the table/bucket.
-            job_id (int/str): The ID of the job to update.
-            payload (dict): The updated job payload.
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.put(f"{self._jobs_url}/{table_name}/{job_id}", json=payload)
-        self._status_code = res.status_code
-        if res.status_code == codes.ok:
-            return res.json()
-        return res.json() if res.content else {}
-
-    def get_all_jobs(self, session=None):
-        """Fetch all jobs across all buckets.
-        Args:
-            session (requests.Session, optional): The session object to use. Defaults to self._session.
-        """
-        session = session or self._session
-        res = session.get(f"{self._jobs_url}/all")
-        self._status_code = res.status_code
-        if res.status_code == codes.ok:
-            jres = res.json()
-            self._items = jres.get('items', [])
-            self._total_cnt = jres.get('total', 0)
-            return jres
-        return {}
+    def bulk_delete_jobs(self, table_name: str, ids: list[int], payload: dict | None = None) -> Response:
+        data = payload if payload is not None else {"ids": ids}
+        return requests.post(f"{self.base_url}/api/jobs/{table_name}/bulk-delete", json=data)
