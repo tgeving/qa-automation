@@ -10,7 +10,9 @@ import urllib.error
 import urllib.request
 
 
-API_LIB_REL = Path("tests") / "jobtracker" / "api" / "lib"
+DEFAULT_API_LIB_REL = Path("tests") / "jobtracker" / "api" / "lib"
+DEFAULT_ENV_VAR = "JOBTRACKER_API_URL"
+DEFAULT_API_URL = "http://localhost:8000"
 
 
 def load_env_file(env_path: Path) -> None:
@@ -125,7 +127,7 @@ def _slugify_snake(text: str) -> str:
 def infer_method_name_from_body(body_src: str) -> str:
     """Best-effort inference of the API library method called inside a test body."""
     match = re.search(
-        r"\b(?:jobs|jobs_client|client|buckets|api_client)\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
+        r"\b(?:jobs|jobs_client|client|buckets|api_client|items|collections|bins)\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
         body_src,
     )
     if match:
@@ -170,15 +172,14 @@ def normalize_test_method_name(raw_name: str, body_src: str, file_stem: str) -> 
     return re.sub(r"_+", "_", "_".join(parts))
 
 
-def load_api_lib_sources(qa_repo: Path) -> tuple[str, dict[str, set[str]], list[str]]:
-    """Scan all library files in tests/jobtracker/api/lib.
-
-    Returns:
-        (markdown_snapshot, methods_by_file, import_hints)
-    """
-    lib_dir = qa_repo / API_LIB_REL
+def load_api_lib_sources(
+    qa_repo: Path,
+    api_lib_rel: Path = DEFAULT_API_LIB_REL,
+) -> tuple[str, dict[str, set[str]], list[str]]:
+    """Scan all library files in the target API lib directory."""
+    lib_dir = qa_repo / api_lib_rel
     if not lib_dir.exists():
-        return f"({API_LIB_REL.as_posix()} not found)", {}, []
+        return f"({api_lib_rel.as_posix()} not found)", {}, []
 
     chunks: list[str] = []
     methods_by_file: dict[str, set[str]] = {}
@@ -196,7 +197,7 @@ def load_api_lib_sources(qa_repo: Path) -> tuple[str, dict[str, set[str]], list[
             tree = ast.parse(source)
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
-                    init_sig = "()"
+                    init_sig = "(session)"
                     for item in node.body:
                         if isinstance(item, ast.FunctionDef):
                             if item.name == "__init__":
@@ -217,29 +218,36 @@ def load_api_lib_sources(qa_repo: Path) -> tuple[str, dict[str, set[str]], list[
         chunks.append(f"### Existing Library: `{rel}`\n```python\n{capped}\n```")
 
     if not chunks:
-        return f"(No .py library files found in {API_LIB_REL.as_posix()})", {}, []
+        return f"(No .py library files found in {api_lib_rel.as_posix()})", {}, []
     return "\n\n".join(chunks), methods_by_file, import_hints
 
 
-def resolve_authoritative_import(qa_repo: Path, target_file: Path) -> str:
+def resolve_authoritative_import(
+    qa_repo: Path,
+    target_file: Path,
+    api_lib_rel: Path = DEFAULT_API_LIB_REL,
+) -> str:
     """Resolve the exact library import line from the existing test file or api/lib."""
     if target_file.exists():
         existing_src = target_file.read_text(encoding="utf-8", errors="ignore")
         match = re.search(
-            r"^(?:from\s+tests\.jobtracker(?:\.api)?\.lib\.[A-Za-z0-9_]+\s+import\s+[A-Za-z0-9_,\s]+|import\s+tests\.jobtracker(?:\.api)?\.lib\.[A-Za-z0-9_]+)",
+            r"^(?:from\s+tests\.[A-Za-z0-9_]+(?:\.api)?\.lib\.[A-Za-z0-9_]+\s+import\s+[A-Za-z0-9_,\s]+|import\s+tests\.[A-Za-z0-9_]+(?:\.api)?\.lib\.[A-Za-z0-9_]+)",
             existing_src,
             flags=re.MULTILINE,
         )
         if match:
             return match.group(0).strip()
 
-    _, _, import_hints = load_api_lib_sources(qa_repo)
+    _, _, import_hints = load_api_lib_sources(qa_repo, api_lib_rel=api_lib_rel)
     for hint in import_hints:
         m = re.search(r"`(from\s+[^\s`]+\s+import\s+[^\s`]+)`", hint)
         if m:
             return m.group(1)
 
-    return "from tests.jobtracker.api.lib.jobs import Jobs"
+    module_prefix = api_lib_rel.as_posix().replace("/", ".")
+    stem = target_file_stem(target_file)
+    cls = "".join(p.capitalize() for p in stem.split("_") if p) or "ApiClient"
+    return f"from {module_prefix}.{stem} import {cls}"
 
 
 def _extract_defined_fixtures(conftest_path: Path) -> set[str]:
@@ -360,6 +368,8 @@ def _ensure_conftest_fixtures(
 def ensure_conftest_hierarchy(
     qa_repo: Path,
     target_file: Path,
+    env_var: str = DEFAULT_ENV_VAR,
+    default_url: str = DEFAULT_API_URL,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
     """Ensure global tests/conftest.py has session and project api/conftest.py has api_base_url."""
@@ -406,7 +416,6 @@ def ensure_conftest_hierarchy(
         if not ok:
             return False, "\n".join(messages)
 
-    env_var = f"{project_name}_API_URL" if project_name != "API" else "API_BASE_URL"
     project_fixtures = {
         "api_base_url": (
             ["import os", "import pytest"],
@@ -414,7 +423,7 @@ def ensure_conftest_hierarchy(
             @pytest.fixture(scope="session")
             def api_base_url() -> str:
                 \"\"\"Base URL for {project_name} API tests.\"\"\"
-                return os.getenv("{env_var}", os.getenv("JOBTRACKER_API_URL", "http://localhost:8000")).rstrip("/")
+                return os.getenv("{env_var}", "{default_url}").rstrip("/")
             """,
         )
     }
@@ -435,6 +444,7 @@ def build_be_qa_prompt(
     architect_doc_rel: str,
     authoritative_import: str,
     target_file: Path,
+    api_lib_rel: Path = DEFAULT_API_LIB_REL,
 ) -> str:
     openapi_paths = get_openapi_paths(openapi_url)
     master_doc = read_optional_file(qa_repo / "agents" / "prompts" / "qa_master.md")
@@ -443,7 +453,7 @@ def build_be_qa_prompt(
     inventory_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_inventory.json")
     placement_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_placement_plan.json")
     context_doc = read_optional_file(qa_repo / "agents" / "projects" / "jobtracker.md")
-    lib_sources, _, import_hints = load_api_lib_sources(qa_repo)
+    lib_sources, _, import_hints = load_api_lib_sources(qa_repo, api_lib_rel=api_lib_rel)
     hints_text = "\n".join(import_hints) if import_hints else "(No classes detected)"
     file_stem = target_file_stem(target_file)
     class_name = derive_test_class_name(target_file)
@@ -462,7 +472,7 @@ def build_be_qa_prompt(
     )
 
     parts = [
-        "# Role: BE QA Agent (`jobtracker-backend`)\n\n",
+        "# Role: BE QA Agent\n\n",
         f"Audit FastAPI endpoints, OpenAPI paths, and DB behaviors for `{repo}` against `{tests_subdir}`.\n\n",
         f"Repository: {repo}\n",
         f"OpenAPI Paths Available: {openapi_paths}\n\n",
@@ -473,28 +483,28 @@ def build_be_qa_prompt(
         "## Hard Convention Enforcement (Overrides Generic Pytest Habits)\n",
         "- Follow **QA Architect Agent** and **Repository Conventions (`agents/CONVENTIONS.md`)** verbatim.\n",
         f"- Use this EXACT import in test files: `{authoritative_import}`.\n",
-        "- ALL API library methods in `tests/jobtracker/api/lib/*.py` MUST use `self.base_url` everywhere (NEVER `BASE_URL`), use `self.session.<verb>(...)`, and support BOTH explicit field keyword arguments AND an optional `payload: dict | None = None` dict (e.g., `def create_job(self, table_name: str, company: str = ..., ..., payload: dict | None = None)`), building/merging the request dict internally when `payload` is omitted.\n",
-        '- In standard tests, prefer passing explicit field keyword arguments directly to library methods (e.g., `jobs_client.create_job(table_name="applied", company="Beta Corp", position="QA Engineer", date_applied="2026-03-01", wfh="Remote", notes="Test job creation", job_link="https://example.com/beta", unemployment=False)`), and use `payload={...}` only when testing malformed/custom raw payload shapes.\n',
+        "- Library constructors MUST take ONLY `session`—NEVER accept `base_url` in `__init__` or pass `base_url` / `api_base_url` when instantiating library classes in tests or fixtures.\n",
+        f"- ALL API library classes in `{api_lib_rel.as_posix()}/*.py` MUST:\n",
+        "  * Set `self.base_url = os.getenv(\"JOBTRACKER_API_URL\", \"http://localhost:8000\").rstrip(\"/\") + \"/api/<resource>\"` (e.g. `/api/jobs`) in `__init__`.\n",
+        "  * Expose EXACTLY ONE `@property def status_code(self) -> int | None` returning `self._status_code`.\n",
+        "  * Use `self.base_url` everywhere (NEVER `BASE_URL`) and `self.session.<verb>(...)`.\n",
+        "  * Omit `payload` completely on GET methods.\n",
+        "  * Keep explicit domain arguments on mutating methods (e.g. `table_name`, `job_id`, `company`, `position`, `date_applied`, `wfh`, `notes`, `job_link`, `unemployment`, `source_table`, `target_table`, `ids`) AND include `payload: dict | None = None` as a fallback override, building the JSON body from those explicit arguments inside the method when `payload is None`.\n",
+        "  * Record `self._status_code = req.status_code`, return `req.json()` on success (`codes.ok` / `codes.created`), and return `req` (`Response`) on non-success status codes.\n",
+        "  * Include a docstring with a non-empty summary line (including on `__init__`) and an `Args:` section with concrete examples for generic args like `table_name` (`'new_jobs_found'`, `'applied'`, `'accepted'`) and defaults (no `Returns:` section).\n",
+        "- For EVERY endpoint (GET, POST, PUT/PATCH, DELETE, bulk/move actions), add negative test specs for **bad payload** (missing/invalid fields, wrong types) and **bad ID / invalid path param in the URL** unless an equivalent test already exists in the suite.\n",
+        "- NEVER put `import` / `from ... import` statements inside a fixture or test function.\n",
+        "- Module-level `@pytest.fixture` functions MUST NEVER take `self`, and emit AT MOST ONE fixture in the test file.\n",
+        "- Include a `created_job` (or resource) fixture that creates a record, `yield`s it, and deletes it in cleanup (`finally` / after `yield`) for lifecycle tests.\n",
+        "- In tests, pass explicit/positional arguments matching the library method signatures, check `client.status_code == codes.ok` / `codes.created` on success, and assert `resp.status_code == codes.bad_request` / `codes.not_found` on errors.\n",
         "- Do NOT annotate pytest fixture parameters like `session` with `Session`, `requests.Session`, or `Any` (use plain `session`).\n",
         "- Always use `@pytest.fixture` (NEVER bare `@fixture`).\n",
-        "- Do NOT call unimported helper functions like `gen_company()` or `gen_job_title()`; use literal or unique test strings unless explicitly imported from an existing module in the snapshot.\n",
-        "- Include ONLY imports that are actually used in the file; keep imports sorted and grouped.\n",
-        "- Do NOT leave unused local variables inside any test method.\n",
         f"- Name the test class EXACTLY `{class_name}`.\n",
-        f"- Name EVERY test method `test_{file_stem}_<Method>_<short_description>` (e.g., `test_{file_stem}_get_jobs_by_table_valid_bucket_returns_items`).\n",
-        f"- ALL JobTracker API library classes/helpers live in `{API_LIB_REL.as_posix()}/`. NEVER create a `tests/jobtracker/lib/` folder.\n",
-        "- If the target library file in `tests/jobtracker/api/lib/` exists, add/update missing methods in it; if it does not exist, create it.\n",
-        "- Always use library class methods inside tests—NEVER hardcode endpoint strings like `f\"{BASE_URL}/api/jobs/...\"` in test methods.\n",
-        "- Define AT MOST ONE module-level `@pytest.fixture` (`created_job`) with an explicit return type annotation and docstring stating what it returns/yields, and delete the created job in teardown.\n",
-        "- Every `def test_...` class method MUST start with `self` and include a short one-line docstring describing what the test is validating.\n",
-        "- Do NOT use `httpx`, `requests.Session()`, inline `import requests`, or `base_url = os.getenv(...)` inside a `def test_*` method.\n",
-        "- Do NOT write meta or reasoning comments inside generated code (keep comments short and factual).\n",
-        "- Always use UPPERCASE `requests.codes` constants (`codes.OK`, `codes.CREATED`, `codes.BAD_REQUEST`, `codes.UNPROCESSABLE_ENTITY`, `codes.NOT_FOUND`).\n",
-        "- Never reference undefined globals (such as `VALID_TABLES` or `BASE_URL`).\n",
+        f"- Name EVERY test method `test_{file_stem}_<Method>_<short_description>`.\n",
         '- Do NOT generate any live `POST /api/scraper/run` test.\n\n',
         "## Verified Library Imports & Constructors\n",
         hints_text,
-        f"\n\n## Authoritative Existing Libraries (`{API_LIB_REL.as_posix()}/`)\n",
+        f"\n\n## Authoritative Existing Libraries (`{api_lib_rel.as_posix()}/`)\n",
         lib_sources,
         f"\n\n## Reference: QA Architect Agent (`{architect_doc_rel}`)\n",
         architect_doc,
@@ -527,9 +537,6 @@ def call_gemini_llm(prompt: str) -> str:
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{model}:generateContent?key={api_key}"
     )
-    if not url.startswith("https://"):
-        raise RuntimeError(f"Invalid Gemini request URL: {url!r}")
-
     payload = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -551,21 +558,49 @@ def extract_python_blocks(markdown: str) -> list[str]:
     return re.findall(r"```(?:python|py)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
 
 
-def split_library_and_test_blocks(markdown: str) -> tuple[list[tuple[str, str]], list[str]]:
-    """Split fenced Python blocks into ([(rel_path, code), ...], test_blocks) using `# FILE:` headers."""
+def split_library_and_test_blocks(
+    markdown: str,
+    api_lib_rel: Path = DEFAULT_API_LIB_REL,
+    target_file: Path | None = None,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Split fenced Python blocks into ([(rel_path, code), ...], test_blocks)."""
     lib_blocks: list[tuple[str, str]] = []
     test_blocks: list[str] = []
+    lib_prefix = api_lib_rel.as_posix().rstrip("/") + "/"
+    default_stem = target_file_stem(target_file) if target_file else "jobs"
+    default_lib_file = f"{lib_prefix}{default_stem}.py"
+
     for block in extract_python_blocks(markdown):
-        first_line = block.strip().splitlines()[0] if block.strip() else ""
-        m = re.match(r"^\s*#\s*FILE:\s*(.+?)\s*$", first_line)
+        stripped = block.strip()
+        if not stripped:
+            continue
+        first_line = stripped.splitlines()[0]
+        m = re.match(
+            r"^\s*#\s*FILE:\s*[`\"']?(.+?)[`\"']?\s*$",
+            first_line,
+            flags=re.IGNORECASE,
+        )
         if m:
-            file_rel = m.group(1).replace("\\", "/")
-            if "api/lib/" in file_rel or file_rel.startswith("tests/jobtracker/lib/"):
-                if file_rel.startswith("tests/jobtracker/lib/"):
-                    file_rel = file_rel.replace("tests/jobtracker/lib/", "tests/jobtracker/api/lib/", 1)
+            file_rel = m.group(1).replace("\\", "/").lstrip("./")
+            if file_rel.startswith("tests/jobtracker/lib/"):
+                file_rel = file_rel.replace("tests/jobtracker/lib/", lib_prefix, 1)
+            elif file_rel.startswith("lib/"):
+                file_rel = lib_prefix + file_rel[len("lib/") :]
+
+            if "api/lib/" in file_rel or file_rel.startswith(lib_prefix):
                 lib_blocks.append((file_rel, block))
                 continue
+
+        if re.search(
+            r"^\s*class\s+(?:Jobs|JobsClient|ApiClient)\b",
+            stripped,
+            flags=re.MULTILINE,
+        ):
+            lib_blocks.append((default_lib_file, block))
+            continue
+
         test_blocks.append(block)
+
     return lib_blocks, test_blocks
 
 
@@ -575,18 +610,19 @@ def call_qa_architect_review(
     audit_markdown: str,
     target_file: Path,
     authoritative_import: str,
+    api_lib_rel: Path = DEFAULT_API_LIB_REL,
 ) -> str:
-    """Second pass: add/update methods on tests/jobtracker/api/lib/* files AND rewrite tests."""
+    """Second pass: add/update methods on api/lib/* files AND rewrite tests."""
     blocks = extract_python_blocks(audit_markdown)
     if not blocks:
         return audit_markdown
 
     architect_doc = read_optional_file(qa_repo / architect_doc_rel)
     conventions_doc = read_optional_file(qa_repo / "agents" / "CONVENTIONS.md")
-    lib_sources, methods_by_file, import_hints = load_api_lib_sources(qa_repo)
+    lib_sources, methods_by_file, import_hints = load_api_lib_sources(qa_repo, api_lib_rel=api_lib_rel)
     hints_text = "\n".join(import_hints) if import_hints else "(No classes detected)"
     existing_target = read_optional_file(target_file) if target_file.exists() else "(Target file does not exist yet)"
-    lib_list = ", ".join(methods_by_file.keys()) or f"{API_LIB_REL.as_posix()}/"
+    lib_list = ", ".join(methods_by_file.keys()) or f"{api_lib_rel.as_posix()}/"
     file_stem = target_file_stem(target_file)
     class_name = derive_test_class_name(target_file)
 
@@ -594,50 +630,381 @@ def call_qa_architect_review(
 
     review_prompt = (
         "# Role: QA Architect Agent (Library-First, Fixture & OOP Gatekeeper)\n\n"
-        "You are reviewing draft backend pytest methods generated by `be_qa_agent.py`.\n"
-        f"ALL JobTracker API libraries live in `{API_LIB_REL.as_posix()}/` (existing files: {lib_list}).\n"
+        f"ALL API libraries live in `{api_lib_rel.as_posix()}/` (existing files: {lib_list}).\n"
         f"Use this EXACT import line: `{authoritative_import}`.\n"
         f"Use this EXACT class name: `{class_name}`.\n"
         f"Name EVERY test method `test_{file_stem}_<Method>_<name_of_test>`.\n\n"
-        "## Verified Library Imports & Constructors (USE THESE EXACTLY)\n"
+        "## Verified Library Imports & Constructors\n"
         f"{hints_text}\n\n"
         "## Output Format (EXACTLY up to two fenced python blocks)\n"
-        "- ALWAYS output a FIRST fenced ` ```python ` block whose very first line is `# FILE: tests/jobtracker/api/lib/<file>.py` containing valid, runnable Python (`def <method>(self, ...):` methods — NO `...` placeholders) that use `self.base_url` everywhere (NEVER `BASE_URL`) and `self.session.<verb>(...)`, and support BOTH explicit field keyword arguments AND an optional `payload: dict | None = None` dict.\n"
-        f"- Output a SECOND fenced ` ```python ` block whose very first line is `# FILE: {target_file.as_posix()}` containing:\n"
-        "  1. AT MOST ONE module-level `@pytest.fixture` named `created_job` (no indentation) with an explicit return annotation (e.g., `-> Generator[dict, None, None]:`) and a short docstring describing exactly what it returns/yields, tearing down the created job after `yield`.\n"
-        f"  2. Class `{class_name}` containing `def test_{file_stem}_<Method>_<name_of_test>(self, ...):` methods (ALWAYS include `self` as the first argument), each with a short one-line docstring describing what the test is validating.\n\n"
+        f"- ALWAYS output a FIRST fenced `python` block whose very first line is `# FILE: {api_lib_rel.as_posix()}/{file_stem}.py` with runnable methods:\n"
+        f"  * `__init__(self, session)` takes ONLY `session` and sets `self.base_url = os.getenv(\"JOBTRACKER_API_URL\", \"http://localhost:8000\").rstrip(\"/\") + \"/api/{file_stem}\"`. \n"
+        "  * Expose EXACTLY ONE `@property def status_code(self) -> int | None` returning `self._status_code`.\n"
+        "  * Mutating methods MUST keep their explicit domain arguments (e.g. `table_name`, `job_id`, `company`, `position`, `date_applied`, `wfh`, `notes`, `job_link`, `unemployment`, `source_table`, `target_table`, `ids`) plus `payload: dict | None = None`, and construct the request body from those explicit arguments inside the method when `payload is None`.\n"
+        "  * Every method (including `__init__`) has a non-empty summary docstring and `Args:` with examples and defaults (no `Returns:`).\n"
+        f"- SECOND block: `# FILE: {target_file.as_posix()}` with:\n"
+        "  * AT MOST ONE module-level `@pytest.fixture` function (NO `self`, NO inline `import` statements inside fixtures).\n"
+        f"  * Class `{class_name}` passing arguments matching the library method signatures.\n\n"
         "## Hard Rules\n"
-        "1. NEVER hardcode endpoint strings like `f\"{BASE_URL}/api/jobs/...\"` or call `requests.post(...)` / `requests.get(...)` inside test methods.\n"
-        "2. Library methods in `tests/jobtracker/api/lib/*.py` MUST use `self.base_url` everywhere (NEVER undefined `BASE_URL`), use `self.session.<verb>(...)`, and accept BOTH explicit field keyword arguments AND `payload: dict | None = None`.\n"
-        "3. Keep ALL valid test methods from the draft (drop only live `/api/scraper/run` tests); do NOT drop tests just to shorten output.\n"
-        "4. Do NOT annotate `session` parameters with `Session`, `requests.Session`, or `Any`. Always use `@pytest.fixture` (NEVER bare `@fixture`).\n"
-        "5. Always read IDs from returned dicts (`created[\"id\"]`), NEVER invent attributes.\n"
-        "6. NEVER use `httpx`, `requests.Session()`, or inline `import requests` / `base_url = ...` inside test methods.\n"
-        "7. Do NOT write meta/reasoning comments in the code. Keep comments brief and factual.\n"
-        "8. Always use UPPERCASE `requests.codes` constants (`codes.OK`, `codes.CREATED`, `codes.BAD_REQUEST`, `codes.UNPROCESSABLE_ENTITY`, `codes.NOT_FOUND`).\n"
-        "9. Remove ALL unused imports and ALL unused local variables inside test methods. Do NOT call unimported helper functions like `gen_company()` or `gen_job_title()`.\n\n"
-        f"## QA Architect Spec (`{architect_doc_rel}`)\n"
-        f"{architect_doc}\n\n"
-        "## Repository Conventions (`agents/CONVENTIONS.md`)\n"
-        f"{conventions_doc}\n\n"
-        f"## Authoritative Existing Libraries (`{API_LIB_REL.as_posix()}/`)\n"
-        f"{lib_sources}\n\n"
-        f"## Existing Target File (`{target_file.name}`)\n"
-        f"```python\n{existing_target[:8000]}\n```\n\n"
-        "## Draft Tests to Rewrite\n"
-        f"{raw_tests}\n"
+        "1. NEVER hardcode `/api/...` strings or call `requests.*` inside test methods.\n"
+        "2. NEVER pass `base_url` or `api_base_url` when constructing library classes.\n"
+        "3. In tests, library calls return `dict` on success and `Response` on errors; assert `status_code`.\n"
+        "4. Include negative tests for bad payloads and bad IDs / invalid path params in the URL for every endpoint unless already present.\n"
+        "5. Do NOT annotate `session` parameters with `Session`, `requests.Session`, or `Any`. Module-level fixtures MUST NOT take `self`.\n"
+        "6. Always use UPPERCASE `requests.codes` constants in tests.\n\n"
+        f"## QA Architect Spec (`{architect_doc_rel}`)\n{architect_doc}\n\n"
+        f"## Conventions\n{conventions_doc}\n\n"
+        f"## Existing Libraries\n{lib_sources}\n\n"
+        f"## Existing Target File\n```python\n{existing_target[:8000]}\n```\n\n"
+        f"## Draft Tests\n{raw_tests}\n"
     )
 
-    print("Running QA Architect review & rewrite pass (targeting tests/jobtracker/api/lib)...")
+    print(f"Running QA Architect review & rewrite pass (targeting {api_lib_rel.as_posix()})...")
     reviewed = call_gemini_llm(review_prompt)
     if extract_python_blocks(reviewed):
         return reviewed
-    print("[WARN] QA Architect pass returned no Python code block; keeping original draft.")
     return audit_markdown
 
 
+def _repair_indentation_heuristically(source: str) -> str:
+    """Best-effort deterministic fix for tabs, trailing spaces, and minor indent drift."""
+    normalized = source.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+    lines = [line.rstrip() for line in normalized.splitlines()]
+    lines = [
+        line
+        for line in lines
+        if not re.match(r"^\s*```(?:python|py)?\s*$", line, flags=re.IGNORECASE)
+    ]
+
+    candidate_lines = list(lines)
+    for _ in range(len(candidate_lines) + 1):
+        candidate = "\n".join(candidate_lines) + "\n"
+        try:
+            ast.parse(candidate)
+            return candidate
+        except IndentationError as exc:
+            lineno = exc.lineno or 1
+            idx = max(0, min(lineno - 1, len(candidate_lines) - 1))
+            line = candidate_lines[idx]
+            stripped = line.lstrip(" ")
+            if not stripped:
+                candidate_lines[idx] = ""
+                continue
+
+            prev_indent = 0
+            for j in range(idx - 1, -1, -1):
+                if candidate_lines[j].strip():
+                    prev_indent = len(candidate_lines[j]) - len(candidate_lines[j].lstrip(" "))
+                    prev_stripped = candidate_lines[j].lstrip(" ")
+                    if prev_stripped.endswith(":") and not stripped.startswith(
+                        ("elif ", "else:", "except", "finally:")
+                    ):
+                        prev_indent += 4
+                    break
+
+            candidate_lines[idx] = (" " * prev_indent) + stripped
+        except SyntaxError:
+            break
+
+    return "\n".join(candidate_lines) + "\n"
+
+
+def _repair_missing_colons(source: str) -> str:
+    """Fix common missing trailing colons on compound Python statements."""
+    block_starters = (
+        r"^(?P<indent>[ ]*)(?:"
+        r"def\s+[A-Za-z0-9_]+\s*\(.*\)(?:\s*->\s*[^:]+)?|"
+        r"async\s+def\s+[A-Za-z0-9_]+\s*\(.*\)(?:\s*->\s*[^:]+)?|"
+        r"class\s+[A-Za-z0-9_]+(?:\([^)]*\))?|"
+        r"if\s+.+|elif\s+.+|else|"
+        r"for\s+.+\s+in\s+.+|while\s+.+|"
+        r"try|except(?:\s+.+)?|finally|with\s+.+"
+        r")$"
+    )
+    fixed_lines: list[str] = []
+    for line in source.splitlines():
+        stripped = line.strip()
+        if (
+            stripped
+            and not stripped.startswith("#")
+            and not stripped.endswith((":", "\\", ",", "(", "[", "{"))
+            and re.match(block_starters, line)
+        ):
+            line = f"{line}:"
+        fixed_lines.append(line)
+    return "\n".join(fixed_lines) + ("\n" if source.endswith("\n") else "")
+
+
+def _llm_repair_python_source(source: str, error_msg: str, context_label: str) -> str | None:
+    """Use Gemini as a fallback to fix stubborn SyntaxError / IndentationError in generated code."""
+    if not os.getenv("GEMINI_API_KEY", "").strip():
+        return None
+
+    prompt = (
+        "You are a Python syntax repair tool.\n"
+        f"Fix the IndentationError/SyntaxError in `{context_label}` while preserving all logic, "
+        "docstrings, imports, and method signatures.\n"
+        f"Compiler/Parser error:\n{error_msg}\n\n"
+        "Return ONLY raw valid Python code with NO markdown fences and NO explanation.\n\n"
+        f"{source}"
+    )
+    try:
+        repaired = call_gemini_llm(prompt)
+    except Exception as exc:
+        print(f"[WARN] LLM syntax repair failed for {context_label}: {exc}")
+        return None
+
+    blocks = extract_python_blocks(repaired)
+    candidate = blocks[0] if blocks else repaired
+    candidate = textwrap.dedent(candidate).strip() + "\n"
+    try:
+        ast.parse(candidate)
+        return candidate
+    except SyntaxError:
+        return None
+
+
+def repair_python_source(
+    source: str,
+    context_label: str,
+    allow_llm: bool = True,
+    enabled: bool = True,
+) -> tuple[str, bool]:
+    """Ensure Python source parses via AST; auto-fix indent/syntax errors if enabled."""
+    current = source.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        ast.parse(current)
+        return current, True
+    except SyntaxError as first_exc:
+        if not enabled:
+            return current, False
+        last_exc = first_exc
+
+    current = _repair_indentation_heuristically(current)
+    try:
+        ast.parse(current)
+        print(f"[INFO] Auto-fixed indentation/syntax in {context_label}.")
+        return current, True
+    except SyntaxError as exc:
+        last_exc = exc
+
+    current = _repair_missing_colons(current)
+    try:
+        ast.parse(current)
+        print(f"[INFO] Auto-fixed missing colons in {context_label}.")
+        return current, True
+    except SyntaxError as exc:
+        last_exc = exc
+
+    if allow_llm:
+        err_detail = f"{type(last_exc).__name__}: {last_exc.msg} (line {last_exc.lineno})"
+        repaired = _llm_repair_python_source(current, err_detail, context_label)
+        if repaired:
+            print(f"[INFO] LLM auto-repaired syntax in {context_label}.")
+            return repaired, True
+
+    return current, False
+
+
+def _describe_arg(name: str, method_name: str) -> str:
+    """Return a concise description of what a library method argument does, with examples."""
+    clean = name.lstrip("*")
+    descriptions = {
+        "session": "Shared HTTP session used for API requests",
+        "table_name": "Target job bucket table name (e.g. 'new_jobs_found', 'applied', 'accepted')",
+        "job_id": "Identifier of the job application record (e.g. 1 or 'abc-123')",
+        "row_id": "Row identifier in the target table (e.g. '1')",
+        "company": "Company name for the job application (e.g. 'Acme Corp')",
+        "position": "Role or job title for the application (e.g. 'Senior SDET')",
+        "date_applied": "Date the application was submitted (e.g. '2026-12-20')",
+        "wfh": "Work-from-home or remote work arrangement (e.g. 'Remote', 'Hybrid')",
+        "notes": "Free-form notes for the job entry",
+        "job_link": "URL pointing to the job posting",
+        "unemployment": "Whether the application is tracked for unemployment",
+        "source_table": "Source job bucket table name (e.g. 'new_jobs_found')",
+        "target_table": "Destination job bucket table name (e.g. 'applied', 'accepted')",
+        "job_ids": "List of job identifiers to operate on",
+        "ids": "List of record IDs to delete in bulk",
+        "payload": "Raw request body dictionary overriding individual fields",
+    }
+    if clean in descriptions:
+        return descriptions[clean]
+    readable = clean.replace("_", " ")
+    return f"{readable.capitalize()} for `{method_name}`"
+
+
+def _default_summary_for_method(name: str) -> str:
+    """Return a sensible fallback summary line when the LLM leaves a docstring blank."""
+    fallbacks = {
+        "__init__": "Initialize the API client with a shared HTTP session.",
+        "get_all_jobs": "Retrieve all tracked job applications across all tables.",
+        "get_jobs_by_table": "Retrieve job applications belonging to a specific table.",
+        "create_job": "Create a new job application record in the target table.",
+        "update_job": "Update an existing job application record.",
+        "delete_job": "Delete a job application record by ID.",
+        "bulk_delete_jobs": "Delete multiple job application records in one request.",
+        "move_job": "Move a job application record to another table.",
+    }
+    return fallbacks.get(name, f"Execute `{name}` against the API.")
+
+
+def _canonical_method_signature(method_name: str, existing_params: str) -> str | None:
+    """Restore explicit domain arguments on known mutating library methods."""
+    canonical = {
+        "create_job": (
+            "self, table_name: str, company: str = '', position: str = '', "
+            "date_applied: str | None = None, wfh: str | None = None, "
+            "notes: str | None = None, job_link: str | None = None, "
+            "unemployment: bool = False, payload: dict | None = None"
+        ),
+        "update_job": (
+            "self, table_name: str, job_id: int | str, company: str | None = None, "
+            "position: str | None = None, date_applied: str | None = None, "
+            "wfh: str | None = None, notes: str | None = None, "
+            "job_link: str | None = None, unemployment: bool | None = None, "
+            "payload: dict | None = None"
+        ),
+        "move_job": (
+            "self, source_table: str, target_table: str, job_id: int | str, "
+            "company: str | None = None, position: str | None = None, "
+            "unemployment: bool | None = None, payload: dict | None = None"
+        ),
+        "bulk_delete_jobs": (
+            "self, table_name: str, ids: list[int | str] | None = None, "
+            "payload: dict | None = None"
+        ),
+    }
+    if method_name not in canonical:
+        return None
+    if "payload" in existing_params and len([p for p in existing_params.split(",") if p.strip()]) >= 3:
+        return None
+    return canonical[method_name]
+
+
+def _ensure_payload_builder_in_method(snippet: str) -> str:
+    """Ensure mutating methods build `body` from explicit arguments when `payload is None`."""
+    dedented = textwrap.dedent(snippet)
+    try:
+        tree = ast.parse(dedented)
+    except SyntaxError:
+        return snippet
+    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+        return snippet
+    fn = tree.body[0]
+    param_names = [a.arg for a in fn.args.args if a.arg not in ("self", "payload")]
+    if "payload" not in [a.arg for a in fn.args.args] or not param_names:
+        return snippet
+    if "body =" in dedented or "payload is None" in dedented:
+        return snippet
+
+    field_names = [
+        p for p in param_names if p not in ("table_name", "source_table", "target_table", "job_id")
+    ]
+    if not field_names:
+        return snippet
+
+    builder_lines = [
+        "if payload is None:",
+        "    body = {",
+        *[f'        "{f}": {f},' for f in field_names],
+        "    }",
+        "    payload = {k: v for k, v in body.items() if v is not None}",
+    ]
+    lines = dedented.splitlines()
+    insert_at = 1
+    if (
+        len(fn.body) > 0
+        and isinstance(fn.body[0], ast.Expr)
+        and isinstance(fn.body[0].value, ast.Constant)
+        and isinstance(fn.body[0].value.value, str)
+    ):
+        insert_at = fn.body[0].end_lineno or 1
+    indented_builder = [f"    {l}" for l in builder_lines]
+    updated = "\n".join(lines[:insert_at] + indented_builder + lines[insert_at:])
+    return textwrap.indent(updated, "    ") if snippet.startswith("    ") else updated
+
+
+def _ensure_method_docstring(snippet: str) -> str:
+    """Ensure a method docstring has a non-empty summary and Args: with defaults (no Returns:)."""
+    dedented = textwrap.dedent(snippet)
+    try:
+        tree = ast.parse(dedented)
+    except SyntaxError:
+        return snippet
+
+    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+        return snippet
+
+    fn = tree.body[0]
+    args_with_defaults: list[tuple[str, str, str | None]] = []
+
+    pos_args = list(fn.args.posonlyargs) + list(fn.args.args)
+    num_pos_defaults = len(fn.args.defaults)
+    pos_default_start = len(pos_args) - num_pos_defaults
+
+    for idx, arg in enumerate(pos_args):
+        if arg.arg == "self":
+            continue
+        ann = ast.unparse(arg.annotation) if arg.annotation else "Any"
+        default_str: str | None = None
+        if idx >= pos_default_start:
+            default_node = fn.args.defaults[idx - pos_default_start]
+            default_str = ast.unparse(default_node)
+        args_with_defaults.append((arg.arg, ann, default_str))
+
+    for arg, default_node in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+        ann = ast.unparse(arg.annotation) if arg.annotation else "Any"
+        default_str = ast.unparse(default_node) if default_node is not None else None
+        args_with_defaults.append((arg.arg, ann, default_str))
+
+    if fn.args.kwarg:
+        ann = ast.unparse(fn.args.kwarg.annotation) if fn.args.kwarg.annotation else "Any"
+        args_with_defaults.append((f"**{fn.args.kwarg.arg}", ann, None))
+
+    existing_doc = (ast.get_docstring(fn, clean=True) or "").strip()
+    first_line = existing_doc.splitlines()[0].strip() if existing_doc else ""
+    summary = first_line if first_line else _default_summary_for_method(fn.name)
+
+    doc_lines = [summary]
+    if args_with_defaults:
+        doc_lines.append("")
+        doc_lines.append("Args:")
+        for name, ann, default_str in args_with_defaults:
+            role = _describe_arg(name, fn.name)
+            if default_str is not None:
+                default_label = "None" if default_str == "None" else default_str
+                doc_lines.append(f"    {name} ({ann}): {role}. Defaults to {default_label}.")
+            else:
+                doc_lines.append(f"    {name} ({ann}): {role}. No default (required).")
+
+    doc_block = "\n".join(
+        [f'"""{doc_lines[0]}']
+        + [f"    {line}" if line else "" for line in doc_lines[1:]]
+        + ['    """']
+    )
+    lines = dedented.splitlines()
+
+    has_docstring = (
+        bool(fn.body)
+        and isinstance(fn.body[0], ast.Expr)
+        and isinstance(fn.body[0].value, ast.Constant)
+        and isinstance(fn.body[0].value.value, str)
+    )
+
+    if has_docstring:
+        doc_start = fn.body[0].lineno - 1
+        doc_end = fn.body[0].end_lineno or (doc_start + 1)
+        new_lines = lines[:doc_start] + [f"    {doc_block}"] + lines[doc_end:]
+    else:
+        insert_at = fn.body[0].lineno - 1 if fn.body else len(lines)
+        new_lines = lines[:insert_at] + [f"    {doc_block}"] + lines[insert_at:]
+
+    updated = "\n".join(new_lines)
+    return textwrap.indent(updated, "    ") if snippet.startswith("    ") else updated
+
+
 def _normalize_library_snippet(snippet: str) -> str:
-    """Fix common LLM mistakes inside library methods: BASE_URL -> self.base_url and raw requests.* calls."""
+    """Fix common LLM mistakes inside library methods: BASE_URL, raw requests.*, GET payloads."""
     fixed = re.sub(r"\{BASE_URL\}", "{self.base_url}", snippet)
     fixed = re.sub(r"\bBASE_URL\b", "self.base_url", fixed)
     fixed = re.sub(
@@ -645,24 +1012,76 @@ def _normalize_library_snippet(snippet: str) -> str:
         r"self.session.\1(",
         fixed,
     )
-    return fixed
+
+    def _rewrite_def(match: re.Match[str]) -> str:
+        name = match.group(1)
+        params = match.group(2)
+        ann = match.group(3) or ""
+        if name.startswith("get_"):
+            cleaned_params = [
+                p.strip()
+                for p in params.split(",")
+                if p.strip() and not re.match(r"^payload\b", p.strip())
+            ]
+            return f"def {name}({', '.join(cleaned_params)}){ann}:"
+        restored = _canonical_method_signature(name, params)
+        if restored:
+            return f"def {name}({restored}){ann}:"
+        return match.group(0)
+
+    fixed = re.sub(
+        r"^def\s+([A-Za-z0-9_]+)\(([^)]*)\)(\s*->\s*[^:]+)?:",
+        _rewrite_def,
+        fixed,
+        flags=re.MULTILINE,
+    )
+
+    fixed = _ensure_payload_builder_in_method(fixed)
+    fixed = re.sub(r"\bcodes\.OK\b", "codes.ok", fixed)
+    fixed = re.sub(r"\bcodes\.CREATED\b", "codes.created", fixed)
+
+    return _ensure_method_docstring(fixed)
 
 
 def _sanitize_library_source(source: str) -> str:
-    """Final safety sweep so library files never contain stray BASE_URL references."""
+    """Final safety sweep so library files never contain stray BASE_URL or duplicate status_code."""
     cleaned = re.sub(r"\{BASE_URL\}", "{self.base_url}", source)
     cleaned = re.sub(r"\bBASE_URL\b", "self.base_url", cleaned)
-    return cleaned
+    try:
+        tree = ast.parse(cleaned)
+    except SyntaxError:
+        return cleaned
+
+    lines = cleaned.splitlines()
+    drop_ranges: list[tuple[int, int]] = []
+    seen_status_code = False
+
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        for item in node.body:
+            if isinstance(item, ast.FunctionDef) and item.name == "status_code":
+                if seen_status_code:
+                    start = min([item.lineno] + [d.lineno for d in item.decorator_list]) - 1
+                    end = item.end_lineno or len(lines)
+                    drop_ranges.append((start, end))
+                else:
+                    seen_status_code = True
+
+    if not drop_ranges:
+        return cleaned
+
+    kept = list(lines)
+    for start, end in sorted(drop_ranges, reverse=True):
+        del kept[start:end]
+    return "\n".join(kept).rstrip() + "\n"
 
 
 def _replace_or_append_class_methods(
     original: str,
     method_snippets_dedented: dict[str, str],
 ) -> tuple[str, int, int]:
-    """Replace existing methods in the first class (if changed) and append new ones.
-
-    Returns: (updated_source, replaced_count, appended_count)
-    """
+    """Replace existing methods in the first class (if changed) and append new ones."""
     tree = ast.parse(original)
     lines = original.splitlines()
     replaced = 0
@@ -685,7 +1104,7 @@ def _replace_or_append_class_methods(
     replacements: list[tuple[int, int, str]] = []
     to_append: list[str] = []
     for name, new_src in method_snippets_dedented.items():
-        indented_new = textwrap.indent(new_src.strip(), "    ")
+        indented_new = textwrap.indent(textwrap.dedent(new_src).strip("\n"), "    ")
         if name in existing_spans:
             start_0, end_0, old_src = existing_spans[name]
             if old_src.strip() != new_src.strip():
@@ -775,21 +1194,46 @@ def _ensure_library_imports(source: str) -> str:
     return body + "\n"
 
 
-def _scaffold_library_file(target_lib: Path, snippets_by_name: dict[str, str]) -> str:
+def _scaffold_library_file(
+    target_lib: Path,
+    snippets_by_name: dict[str, str],
+    env_var: str = DEFAULT_ENV_VAR,
+    default_url: str = DEFAULT_API_URL,
+) -> str:
     """Create a new API library class file when the target library does not exist."""
     stem = target_lib.stem.lower()
     class_name = "".join(part.capitalize() for part in stem.split("_") if part) or "ApiClient"
-    base_url_expr = 'os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")'
-    init_block = textwrap.dedent(
+    resource_slug = stem.replace("_", "-")
+    raw_init = textwrap.dedent(
         f"""\
-            def __init__(self, session, base_url: str | None = None) -> None:
-                self.session = session
-                self.base_url = (base_url or {base_url_expr}).rstrip("/")
-                self.status_code: int | None = None
+        def __init__(self, session) -> None:
+            self.session = session
+            self.base_url = os.getenv("{env_var}", "{default_url}").rstrip("/") + "/api/{resource_slug}"
+            self._status_code: int | None = None
+            self._job_id: int | str | None = None
         """
     )
-    method_blocks = [textwrap.indent(src.strip(), "    ") for src in snippets_by_name.values()]
-    body = textwrap.indent(init_block, "    ") + "\n\n" + "\n\n".join(method_blocks)
+    documented_init = textwrap.dedent(_ensure_method_docstring(raw_init)).strip("\n")
+    init_block = textwrap.indent(documented_init, "    ")
+
+    status_prop = textwrap.indent(
+        textwrap.dedent(
+            '''\
+            @property
+            def status_code(self) -> int | None:
+                """HTTP status code recorded from the most recent request."""
+                return self._status_code'''
+        ),
+        "    ",
+    )
+
+    filtered_snippets = {k: v for k, v in snippets_by_name.items() if k != "status_code"}
+    method_blocks: list[str] = []
+    for src in filtered_snippets.values():
+        dedented = textwrap.dedent(src).strip("\n")
+        method_blocks.append(textwrap.indent(dedented, "    "))
+
+    body = "\n\n".join([init_block, status_prop] + method_blocks)
     raw_source = f"import os\n\n\nclass {class_name}:\n{body}\n"
     return _sanitize_library_source(_ensure_library_imports(raw_source))
 
@@ -798,6 +1242,9 @@ def apply_library_methods(
     qa_repo: Path,
     lib_blocks: list[tuple[str, str]],
     dry_run: bool = False,
+    auto_repair: bool = True,
+    env_var: str = DEFAULT_ENV_VAR,
+    default_url: str = DEFAULT_API_URL,
 ) -> tuple[bool, str, set[str]]:
     """If the library file exists, update/add missing methods; if not, create it."""
     if not lib_blocks:
@@ -815,9 +1262,15 @@ def apply_library_methods(
         try:
             tree = ast.parse(code)
         except SyntaxError as exc:
-            preview = "\n".join(code.splitlines()[:8])
-            print(f"[WARN] Skipped library block #{idx} due to SyntaxError: {exc}\n{preview}")
-            continue
+            repaired_code, ok_repair = repair_python_source(
+                code, f"lib_block_{idx}", allow_llm=not dry_run, enabled=auto_repair
+            )
+            if not ok_repair:
+                preview = "\n".join(code.splitlines()[:8])
+                print(f"[WARN] Skipped library block #{idx} due to SyntaxError: {exc}\n{preview}")
+                continue
+            code = repaired_code
+            tree = ast.parse(code)
 
         lines = code.splitlines()
         snippets_by_name: dict[str, str] = {}
@@ -827,6 +1280,8 @@ def apply_library_methods(
             for cls in class_nodes:
                 for node in cls.body:
                     if isinstance(node, ast.FunctionDef) and not node.name.startswith("__"):
+                        if node.name == "status_code":
+                            continue
                         snippet = textwrap.dedent(
                             "\n".join(lines[node.lineno - 1 : node.end_lineno or len(lines)])
                         )
@@ -835,20 +1290,25 @@ def apply_library_methods(
         else:
             for node in tree.body:
                 if isinstance(node, ast.FunctionDef) and not node.name.startswith("__"):
+                    if node.name == "status_code":
+                        continue
                     snippet = textwrap.dedent(
                         "\n".join(lines[node.lineno - 1 : node.end_lineno or len(lines)])
                     )
                     snippets_by_name[node.name] = _normalize_library_snippet(snippet)
                     handled_methods.add(node.name)
 
-        if not snippets_by_name:
-            messages.append(f"No library methods in block #{idx}.")
-            continue
-
         rel_name = target_lib.relative_to(qa_repo).as_posix()
 
         if not file_existed:
-            updated = _scaffold_library_file(target_lib, snippets_by_name)
+            updated = _scaffold_library_file(
+                target_lib, snippets_by_name, env_var=env_var, default_url=default_url
+            )
+            updated, valid = repair_python_source(
+                updated, rel_name, allow_llm=not dry_run, enabled=auto_repair
+            )
+            if not valid:
+                return False, f"AST/syntax repair failed for {rel_name}", set()
             if dry_run:
                 messages.append(f"[DRY-RUN] Would create {rel_name} with {len(snippets_by_name)} method(s)")
                 continue
@@ -868,6 +1328,10 @@ def apply_library_methods(
             messages.append(f"Created {rel_name} with {len(snippets_by_name)} method(s)")
             continue
 
+        if not snippets_by_name:
+            messages.append(f"No library methods in block #{idx}.")
+            continue
+
         original = target_lib.read_text(encoding="utf-8")
         try:
             updated, replaced, appended = _replace_or_append_class_methods(original, snippets_by_name)
@@ -875,6 +1339,12 @@ def apply_library_methods(
         except SyntaxError as exc:
             messages.append(f"[WARN] Could not parse {target_lib.name} for method update: {exc}")
             continue
+
+        updated, valid = repair_python_source(
+            updated, rel_name, allow_llm=not dry_run, enabled=auto_repair
+        )
+        if not valid:
+            return False, f"AST/syntax repair failed for {rel_name}", set()
 
         if updated == original:
             messages.append(f"No library changes needed in {rel_name}.")
@@ -962,6 +1432,25 @@ def _strip_session_annotations(params: str) -> str:
     return ", ".join(cleaned_parts)
 
 
+def _strip_fixture_self(params: str) -> str:
+    """Strip accidental `self` and session type annotations from module-level fixtures."""
+    cleaned = _strip_session_annotations(params)
+    if not cleaned.strip():
+        return ""
+    parts = [p.strip() for p in cleaned.split(",") if p.strip() and p.strip() != "self"]
+    return ", ".join(parts)
+
+
+def _strip_inline_imports(source: str) -> str:
+    """Remove import / from-import lines inside fixture or test bodies."""
+    kept: list[str] = []
+    for line in source.splitlines():
+        if re.match(r"^\s*(?:from\s+\S+\s+import\s+.+|import\s+.+)\s*$", line):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def sanitize_undefined_generators(source: str) -> str:
     """Replace unimported gen_company() / gen_job_title() calls with deterministic literals."""
     replacements = {
@@ -976,8 +1465,9 @@ def sanitize_undefined_generators(source: str) -> str:
 
 def normalize_generated_method(dedented: str, raw_name: str, file_stem: str) -> str:
     dedented = sanitize_undefined_generators(dedented)
+    dedented = _strip_inline_imports(dedented)
     dedented = re.sub(
-        r'^[ \t]*(?:import requests|import httpx|session\s*=\s*requests\.Session\(\)|client\s*=\s*httpx\.Client\([^\n]*\)|client\.close\(\)|base_url\s*=\s*os\.getenv\([^\n]+\))[ \t]*\n',
+        r'^[ \t]*(?:session\s*=\s*requests\.Session\(\)|client\s*=\s*httpx\.Client\([^\n]*\)|client\.close\(\)|base_url\s*=\s*os\.getenv\([^\n]+\))[ \t]*\n',
         "",
         dedented,
         flags=re.MULTILINE,
@@ -987,12 +1477,6 @@ def normalize_generated_method(dedented: str, raw_name: str, file_stem: str) -> 
         "",
         dedented,
         flags=re.MULTILINE,
-    )
-    dedented = re.sub(
-        r'^[ \t]*#.*(?:Rule\s+\d+|JobsClient wraps|Wait,|Let\'s use|matching the target file|permitted for un-wrapped).*?\n',
-        "",
-        dedented,
-        flags=re.MULTILINE | re.IGNORECASE,
     )
     dedented = re.sub(r"\{base_url\}", "{BASE_URL}", dedented)
 
@@ -1120,11 +1604,11 @@ def extract_fixtures_and_methods_from_blocks(
                 for d in node.decorator_list
             )
             if is_fixture:
-                if node.name in existing_names or len(added_fixtures) >= 1:
+                if node.name in existing_names or node.name == "session" or len(added_fixtures) >= 1:
                     continue
                 dec_start = min(d.lineno for d in node.decorator_list) - 1
                 end = node.end_lineno or len(lines)
-                fixture_src = textwrap.dedent("\n".join(lines[dec_start:end]))
+                fixture_src = _strip_inline_imports(textwrap.dedent("\n".join(lines[dec_start:end])))
                 fixture_lines = fixture_src.splitlines()
                 if fixture_lines:
                     fixture_lines[0] = re.sub(r"^\s*@fixture\b", "@pytest.fixture", fixture_lines[0])
@@ -1132,7 +1616,7 @@ def extract_fixtures_and_methods_from_blocks(
                     if line.startswith("def "):
                         fixture_lines[i] = re.sub(
                             r"^(def\s+[A-Za-z0-9_]+)\(([^)]*)\)",
-                            lambda m: f"{m.group(1)}({_strip_session_annotations(m.group(2))})",
+                            lambda m: f"{m.group(1)}({_strip_fixture_self(m.group(2))})",
                             line,
                         )
                         break
@@ -1296,15 +1780,18 @@ def apply_be_tests_to_file(
     target_file: Path,
     test_blocks: list[str],
     known_lib_methods: set[str],
+    api_lib_rel: Path = DEFAULT_API_LIB_REL,
+    default_url: str = DEFAULT_API_URL,
     dry_run: bool = False,
     strict_conventions: bool = False,
     allow_duplicate_names: bool = False,
+    auto_repair: bool = True,
 ) -> tuple[bool, str]:
     file_existed = target_file.exists()
     original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_names = set(re.findall(r"def ([A-Za-z0-9_]+)\s*\(", original))
     existing_fingerprints = _extract_existing_fingerprints(original)
-    authoritative_import = resolve_authoritative_import(qa_repo, target_file)
+    authoritative_import = resolve_authoritative_import(qa_repo, target_file, api_lib_rel=api_lib_rel)
     file_stem = target_file_stem(target_file)
     class_name = derive_test_class_name(target_file)
 
@@ -1349,7 +1836,7 @@ def apply_be_tests_to_file(
         header_lines.append("from requests import codes")
         header_lines.append(authoritative_import)
         header = "\n".join(header_lines) + "\n\n"
-        base_url_block = 'BASE_URL = os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")\n\n\n' if needs_base_url else ""
+        base_url_block = f'BASE_URL = "{default_url}"\n\n\n' if needs_base_url else ""
         fixture_section = ("\n\n".join(new_fixtures) + "\n\n\n") if new_fixtures else ""
         updated = (
             header
@@ -1363,7 +1850,7 @@ def apply_be_tests_to_file(
     else:
         updated = original
         updated = re.sub(
-            r"^from\s+tests\.jobtracker(?:\.api)?\.lib\.[A-Za-z0-9_]+\s+import\s+.*\n",
+            r"^from\s+tests\.[A-Za-z0-9_]+(?:\.api)?\.lib\.[A-Za-z0-9_]+\s+import\s+.*\n",
             "",
             updated,
             flags=re.MULTILINE,
@@ -1395,6 +1882,11 @@ def apply_be_tests_to_file(
         action = "Appended"
 
     updated = optimize_file_imports(updated)
+    updated, valid = repair_python_source(
+        updated, target_file.name, allow_llm=not dry_run, enabled=auto_repair
+    )
+    if not valid:
+        return False, f"AST/syntax repair failed for {target_file}"
 
     if dry_run:
         verb = "create" if not file_existed else "update"
@@ -1431,30 +1923,31 @@ def main() -> None:
     parser.add_argument("--be-repo", default="../jobtracker-backend")
     parser.add_argument("--qa-repo", default=".")
     parser.add_argument("--tests-subdir", default="tests/jobtracker/api")
+    parser.add_argument("--api-lib-rel", default=DEFAULT_API_LIB_REL.as_posix())
+    parser.add_argument("--env-var", default=DEFAULT_ENV_VAR)
+    parser.add_argument("--default-url", default=DEFAULT_API_URL)
     parser.add_argument("--openapi-url", default="http://localhost:8000/openapi.json")
-    parser.add_argument(
-        "--architect-doc",
-        default="agents/prompts/qa_architect.md",
-        help="Path (relative to qa-repo) to the qa_architect agent prompt/conventions doc.",
-    )
+    parser.add_argument("--architect-doc", default="agents/prompts/qa_architect.md")
     parser.add_argument("--out", default="")
-    parser.add_argument("--skip-llm", action="store_true", help="Reuse existing --out markdown file instead of calling Gemini.")
-    parser.add_argument("--no-architect-review", action="store_true", help="Skip the QA Architect rewrite pass.")
-    parser.add_argument("--strict-conventions", action="store_true", help="Skip any test method that triggers a convention warning.")
-    parser.add_argument("--allow-duplicate-names", action="store_true", help="Append _2/_3 suffixes instead of skipping duplicate test names.")
+    parser.add_argument("--skip-llm", action="store_true")
+    parser.add_argument("--no-architect-review", action="store_true")
+    parser.add_argument("--no-auto-repair", action="store_true")
+    parser.add_argument("--strict-conventions", action="store_true")
+    parser.add_argument("--allow-duplicate-names", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--apply", action="store_true", help="Patch existing library in tests/jobtracker/api/lib/ and append tests.")
-    parser.add_argument("--apply-dry-run", action="store_true", help="Preview library & test changes without modifying files.")
+    parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--apply-dry-run", action="store_true")
     parser.add_argument("--target-file", default="tests/jobtracker/api/test_jobs.py")
     args = parser.parse_args()
 
     qa_repo = Path(args.qa_repo).resolve()
     be_repo = Path(args.be_repo).resolve()
     target_path = (qa_repo / args.target_file).resolve()
+    api_lib_rel = Path(args.api_lib_rel)
     load_env_file(qa_repo / ".env")
-    _, methods_by_file, _ = load_api_lib_sources(qa_repo)
+    _, methods_by_file, _ = load_api_lib_sources(qa_repo, api_lib_rel=api_lib_rel)
     known_lib_methods = set().union(*methods_by_file.values()) if methods_by_file else set()
-    authoritative_import = resolve_authoritative_import(qa_repo, target_path)
+    authoritative_import = resolve_authoritative_import(qa_repo, target_path, api_lib_rel=api_lib_rel)
 
     if args.skip_llm:
         if not args.out or not Path(args.out).exists():
@@ -1471,6 +1964,7 @@ def main() -> None:
             architect_doc_rel=args.architect_doc,
             authoritative_import=authoritative_import,
             target_file=target_path,
+            api_lib_rel=api_lib_rel,
         )
 
         if args.dry_run:
@@ -1495,6 +1989,7 @@ def main() -> None:
                 audit_markdown=markdown,
                 target_file=target_path,
                 authoritative_import=authoritative_import,
+                api_lib_rel=api_lib_rel,
             )
             if args.out:
                 reviewed_out = Path(args.out).with_name(f"{Path(args.out).stem}_reviewed.md")
@@ -1504,6 +1999,8 @@ def main() -> None:
         conftest_ok, conftest_msg = ensure_conftest_hierarchy(
             qa_repo=qa_repo,
             target_file=target_path,
+            env_var=args.env_var,
+            default_url=args.default_url,
             dry_run=args.apply_dry_run,
         )
         if conftest_msg:
@@ -1511,9 +2008,24 @@ def main() -> None:
         if not conftest_ok:
             raise SystemExit(1)
 
-        lib_blocks, test_blocks = split_library_and_test_blocks(tests_markdown)
+        auto_repair = not args.no_auto_repair
+        lib_blocks, test_blocks = split_library_and_test_blocks(
+            tests_markdown, api_lib_rel=api_lib_rel, target_file=target_path
+        )
+        print(f"[DEBUG] Parsed {len(lib_blocks)} library block(s) and {len(test_blocks)} test block(s).")
+
+        if not lib_blocks:
+            default_lib_rel = f"{api_lib_rel.as_posix().rstrip('/')}/{target_file_stem(target_path)}.py"
+            if not (qa_repo / default_lib_rel).exists():
+                lib_blocks = [(default_lib_rel, "")]
+
         lib_ok, lib_msg, updated_methods = apply_library_methods(
-            qa_repo, lib_blocks, dry_run=args.apply_dry_run
+            qa_repo,
+            lib_blocks,
+            dry_run=args.apply_dry_run,
+            auto_repair=auto_repair,
+            env_var=args.env_var,
+            default_url=args.default_url,
         )
         if lib_msg:
             print(lib_msg)
@@ -1526,9 +2038,12 @@ def main() -> None:
             target_file=target_path,
             test_blocks=test_blocks,
             known_lib_methods=all_lib_methods,
+            api_lib_rel=api_lib_rel,
+            default_url=args.default_url,
             dry_run=args.apply_dry_run,
             strict_conventions=args.strict_conventions,
             allow_duplicate_names=args.allow_duplicate_names,
+            auto_repair=auto_repair,
         )
         print(msg)
         if not ok:
