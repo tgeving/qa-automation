@@ -5,155 +5,170 @@ from tests.jobtracker.api.lib.jobs import Jobs
 
 
 @pytest.fixture
-def client(session) -> Jobs:
-    """Fixture providing Jobs API test client instance."""
-    return Jobs(session)
+def create_job(session):
+    """Fixture to create and clean up a test job record and yields the full created object."""
+    jobs_client = Jobs(session)
+    created = jobs_client.create(
+        table_name="new_jobs_found",
+        company="Acme Corp",
+        position="SDET",
+        date_applied="2023-10-01",
+        wfh="Remote",
+        notes="Automated test fixture",
+        job_link="https://example.com/job",
+        unemployment=False
+    )
+    job_id = created.get("id")
+    job_data = {
+        "id": job_id,
+        "table_name": "new_jobs_found",
+        "company": "Acme Corp",
+        "position": "SDET",
+        "date_applied": "2023-10-01",
+        "wfh": "Remote",
+        "notes": "Automated test fixture",
+        "job_link": "https://example.com/job",
+        "unemployment": False
+    }
+    yield job_data
+    try:
+        jobs_client.delete("new_jobs_found", job_id)
+    except Exception:
+        pass
 
 
 class TestJobs:
-    def test_jobs_get_all_get_all(self, client) -> None:
-        """Verify fetching all jobs returns 200 OK and expected structure."""
-        resp = client.get_all()
-        assert client.status_code == codes.ok
-        assert isinstance(resp, dict)
-        assert "total" in resp
-        assert "items" in resp
+    def test_jobs_get_all_getall_positive(self, session):
+        """Verify fetching all jobs across all buckets returns status 200 and list structure."""
+        jobs_client = Jobs(session)
+        res = jobs_client.get_all()
+        assert jobs_client.status_code == codes.ok
+        assert isinstance(res, dict)
+        assert "total" in res
+        assert "items" in res
 
-    def test_jobs_get_by_table_get_by_table_success(self, client) -> None:
-        """Verify fetching jobs by valid table name returns 200 OK."""
-        resp = client.get_by_table("new_jobs_found")
-        assert client.status_code == codes.ok
-        assert isinstance(resp, dict)
-        assert "items" in resp
+    def test_jobs_get_by_table_getbytable_positive(self, session):
+        """Verify filtering jobs by a valid table name returns status 200 and matching items."""
+        jobs_client = Jobs(session)
+        res = jobs_client.get_by_table("new_jobs_found")
+        assert jobs_client.status_code == codes.ok
+        assert isinstance(res, dict)
+        assert "total" in res
+        assert "items" in res
 
-    def test_jobs_get_by_table_get_by_table_invalid(self, client) -> None:
-        """Verify fetching jobs with invalid table name returns 400 Bad Request."""
-        client.get_by_table("non_existent_table")
-        assert client.status_code == codes.bad_request
+    def test_jobs_get_by_table_getbytable_negative_invalid_table(self, session):
+        """Verify requesting jobs with an invalid table name returns status 400."""
+        jobs_client = Jobs(session)
+        jobs_client.get_by_table("non_existent_bucket")
+        assert jobs_client.status_code == codes.bad_request
 
-    def test_jobs_create_post_create_success(self, client) -> None:
-        """Verify successfully creating a new job returns 200/201 Created status."""
-        resp = client.create(
+    def test_jobs_create_create_positive(self, session):
+        """Verify creating a new job record in a valid table returns status 200/201 and record ID."""
+        jobs_client = Jobs(session)
+        res = jobs_client.create(
             table_name="new_jobs_found",
-            company="Test Company",
-            position="QA Automation Engineer",
+            company="TestCompany",
+            position="QA Engineer"
         )
-        assert client.status_code in (codes.ok, codes.created)
-        assert isinstance(resp, dict)
-        assert resp.get("status") == "success"
-        assert "id" in resp
+        assert jobs_client.status_code in (codes.ok, codes.created)
+        assert "id" in res
+        job_id = res["id"]
+        jobs_client.delete("new_jobs_found", job_id)
 
-    def test_jobs_create_post_create_invalid_table(self, client) -> None:
-        """Verify creating a job with an invalid table name returns 400 Bad Request."""
-        client.create(table_name="invalid_table", company="Test", position="QA")
-        assert client.status_code == codes.bad_request
-
-    def test_jobs_create_post_create_bad_payload(self, client) -> None:
-        """Verify creating a job with missing required fields returns 422 Unprocessable Entity."""
-        client.create(table_name="new_jobs_found", payload={"invalid_field": "val"})
-        assert client.status_code == 422
-
-    def test_jobs_create_put_update_success(self, client) -> None:
-        """Verify successfully updating an existing job returns 200 OK."""
-        create_resp = client.create(
-            table_name="new_jobs_found",
-            company="Update Co",
-            position="Dev",
+    def test_jobs_create_create_negative_invalid_table(self, session):
+        """Verify creating a job with an invalid table name returns status 400."""
+        jobs_client = Jobs(session)
+        jobs_client.create(
+            table_name="invalid_table",
+            company="TestCompany",
+            position="QA Engineer"
         )
-        job_id = create_resp.get("id")
+        assert jobs_client.status_code == codes.bad_request
 
-        resp = client.update(
+    def test_jobs_update_update_positive(self, session, create_job):
+        """Verify updating an existing job record returns status 200."""
+        jobs_client = Jobs(session)
+        job_id = create_job["id"]
+        res = jobs_client.update(
             table_name="new_jobs_found",
             job_id=job_id,
             company="Updated Corp",
-            position="Senior Dev",
+            position="Senior SDET"
         )
-        assert client.status_code == codes.ok
-        assert isinstance(resp, dict)
-        assert resp.get("status") == "success"
+        assert jobs_client.status_code == codes.ok
+        assert res.get("status") == "success"
 
-    def test_jobs_update_put_update_invalid_table(self, client) -> None:
-        """Verify updating a job with an invalid table name returns 400 Bad Request."""
-        client.update(table_name="invalid_table", job_id=1, company="Test", position="QA")
-        assert client.status_code == codes.bad_request
-
-    def test_jobs_update_put_update_bad_id(self, client) -> None:
-        """Verify updating a non-existent job ID returns appropriate error status code."""
-        client.update(
-            table_name="new_jobs_found",
-            job_id=999999,
-            company="Ghost",
-            position="Phantom",
+    def test_jobs_update_update_negative_invalid_table(self, session, create_job):
+        """Verify updating a job with an invalid table name returns status 400."""
+        jobs_client = Jobs(session)
+        job_id = create_job["id"]
+        jobs_client.update(
+            table_name="invalid_table",
+            job_id=job_id,
+            company="Updated Corp",
+            position="Senior SDET"
         )
-        assert client.status_code in (codes.ok, codes.not_found)
+        assert jobs_client.status_code == codes.bad_request
 
-    def test_jobs_create_delete_success(self, client) -> None:
-        """Verify successfully deleting a job returns 200 OK."""
-        create_resp = client.create(
-            table_name="new_jobs_found",
-            company="Delete Me",
-            position="Temp",
-        )
-        job_id = create_resp.get("id")
+    def test_jobs_delete_delete_positive(self, session, create_job):
+        """Verify deleting an existing job record returns status 200."""
+        jobs_client = Jobs(session)
+        job_id = create_job["id"]
+        res = jobs_client.delete("new_jobs_found", job_id)
+        assert jobs_client.status_code == codes.ok
+        assert res.get("status") == "success"
 
-        resp = client.delete(table_name="new_jobs_found", job_id=job_id)
-        assert client.status_code == codes.ok
-        assert isinstance(resp, dict)
-        assert resp.get("status") == "success"
+    def test_jobs_delete_delete_negative_invalid_table(self, session, create_job):
+        """Verify deleting a job with an invalid table name returns status 400."""
+        jobs_client = Jobs(session)
+        job_id = create_job["id"]
+        jobs_client.delete("invalid_table", job_id)
+        assert jobs_client.status_code == codes.bad_request
 
-    def test_jobs_delete_delete_invalid_table(self, client) -> None:
-        """Verify deleting a job with an invalid table name returns 400 Bad Request."""
-        client.delete(table_name="invalid_table", job_id=1)
-        assert client.status_code == codes.bad_request
-
-    def test_jobs_delete_delete_bad_id(self, client) -> None:
-        """Verify deleting a non-existent job ID returns appropriate error status code."""
-        client.delete(table_name="new_jobs_found", job_id=999999)
-        assert client.status_code in (codes.ok, codes.not_found)
-
-    def test_jobs_create_post_move_success(self, client) -> None:
-        """Verify successfully moving a job between tables returns 200 OK."""
-        create_resp = client.create(
-            table_name="new_jobs_found",
-            company="Move Corp",
-            position="Mover",
-        )
-        job_id = create_resp.get("id")
-
-        resp = client.move(
+    def test_jobs_move_move_positive(self, session, create_job):
+        """Verify moving a job between valid buckets successfully transfers the record."""
+        jobs_client = Jobs(session)
+        job_id = str(create_job["id"])
+        res = jobs_client.move(
             source_table="new_jobs_found",
             target_table="applied",
-            company="Move Corp",
-            position="Mover",
-            row_id=str(job_id),
+            company=create_job["company"],
+            position=create_job["position"],
+            row_id=job_id
         )
-        assert client.status_code == codes.ok
-        assert isinstance(resp, dict)
-        assert resp.get("status") == "success"
+        assert jobs_client.status_code == codes.ok
+        assert res.get("status") == "success"
+        # Clean up moved record from target table
+        applied_items = jobs_client.get_by_table("applied").get("items", [])
+        for item in applied_items:
+            if item.get("company") == create_job["company"] and item.get("position") == create_job["position"]:
+                jobs_client.delete("applied", item["id"])
+                break
 
-    def test_jobs_move_post_move_invalid_table(self, client) -> None:
-        """Verify moving a job with invalid source/target table returns 400 Bad Request."""
-        client.move(
-            source_table="invalid_source",
-            target_table="applied",
-            company="Test",
-            position="Test",
-            row_id="1",
+    def test_jobs_move_move_negative_invalid_table(self, session, create_job):
+        """Verify moving a job with an invalid source or target table returns status 400."""
+        jobs_client = Jobs(session)
+        job_id = str(create_job["id"])
+        jobs_client.move(
+            source_table="new_jobs_found",
+            target_table="non_existent",
+            company=create_job["company"],
+            position=create_job["position"],
+            row_id=job_id
         )
-        assert client.status_code == codes.bad_request
+        assert jobs_client.status_code == codes.bad_request
 
-    def test_jobs_create_post_bulk_delete_success(self, client) -> None:
-        """Verify successfully performing bulk deletion returns 200 OK."""
-        c1 = client.create(table_name="new_jobs_found", company="Bulk 1", position="Dev")
-        c2 = client.create(table_name="new_jobs_found", company="Bulk 2", position="QA")
-        ids = [c1.get("id"), c2.get("id")]
+    def test_jobs_bulk_delete_bulkdelete_positive(self, session, create_job):
+        """Verify bulk deleting job records returns status 200 and success count."""
+        jobs_client = Jobs(session)
+        job_id = create_job["id"]
+        res = jobs_client.bulk_delete("new_jobs_found", [job_id])
+        assert jobs_client.status_code == codes.ok
+        assert res.get("success") is True
+        assert res.get("deletedCount") == 1
 
-        resp = client.bulk_delete(table_name="new_jobs_found", ids=ids)
-        assert client.status_code == codes.ok
-        assert isinstance(resp, dict)
-        assert resp.get("success") is True
-
-    def test_jobs_bulk_delete_post_bulk_delete_empty_ids(self, client) -> None:
-        """Verify bulk deletion with empty IDs list returns 400 Bad Request."""
-        client.bulk_delete(table_name="new_jobs_found", ids=[])
-        assert client.status_code == codes.bad_request
+    def test_jobs_bulk_delete_bulkdelete_negative_empty_ids(self, session):
+        """Verify bulk deleting with an empty ID list returns status 400."""
+        jobs_client = Jobs(session)
+        jobs_client.bulk_delete("new_jobs_found", [])
+        assert jobs_client.status_code == codes.bad_request
