@@ -1,3 +1,5 @@
+from typing import Generator
+import pytest
 import requests
 import os
 from requests import codes
@@ -5,7 +7,16 @@ from tests.jobtracker.lib.jobs import JobsClient
 
 BASE_URL = os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")
 
-
+@pytest.fixture
+def created_job(requests_session) -> Generator[dict, None, None]:
+    """Fixture that creates a temporary test job in new_jobs_found and cleans it up after test execution."""
+    jobs = Jobs(requests_session)
+    payload = {"company": "Test Fixture Co", "position": "QA Engineer"}
+    created = jobs.create_job("new_jobs_found", payload)
+    job_id = created.get("id")
+    yield {"id": job_id, "company": "Test Fixture Co", "position": "QA Engineer"}
+    if job_id:
+        jobs.delete_job("new_jobs_found", job_id)
 
 class TestJobs:
 
@@ -194,3 +205,39 @@ class TestJobs:
             # Fallback cleanup just in case
             for j_id in ids_to_delete:
                 jobs.delete_job(table_name, j_id)
+
+    def test_application_get_buckets(self, requests_session):
+        """Validate getting jobs by table bucket returns status OK and expected structure."""
+        jobs = Jobs(requests_session)
+        res = jobs.get_jobs_by_table("new_jobs_found")
+        assert jobs.status_code == codes.OK
+        assert isinstance(res, dict)
+        assert "total" in res
+        assert "items" in res
+
+    def test_get_jobs_invalid_table_returns_bad_request(self, requests_session):
+        """Validate fetching jobs with an invalid table name returns 400 Bad Request."""
+        jobs = Jobs(requests_session)
+        jobs.get_jobs_by_table("non_existent_bucket")
+        assert jobs.status_code == codes.BAD_REQUEST
+
+    def test_create_job_invalid_table_returns_bad_request(self, requests_session):
+        """Validate creating a job with an invalid table name returns 400 Bad Request."""
+        jobs = Jobs(requests_session)
+        jobs.create_job("non_existent_bucket", {"company": "Foo", "position": "Bar"})
+        assert jobs.status_code == codes.BAD_REQUEST
+
+    def test_bulk_delete_jobs_success(self, requests_session, created_job):
+        """Validate bulk deleting job IDs successfully removes them from the table."""
+        jobs = Jobs(requests_session)
+        job_id = created_job["id"]
+        result = jobs.bulk_delete_jobs("new_jobs_found", [job_id])
+        assert jobs.status_code == codes.OK
+        assert result.get("success") is True
+        assert result.get("deletedCount") == 1
+
+    def test_bulk_delete_empty_ids_returns_bad_request(self, requests_session):
+        """Validate bulk deleting with an empty list of IDs returns 400 Bad Request."""
+        jobs = Jobs(requests_session)
+        jobs.bulk_delete_jobs("new_jobs_found", [])
+        assert jobs.status_code == codes.BAD_REQUEST

@@ -157,3 +157,90 @@ test.describe('Jobs — Unemployment Checkbox & Column', () => {
       await expect(scraperModalHeading).not.toBeVisible();
     }
 });
+
+test.describe('Jobs — AI-Generated Coverage', () => {
+  test('Validate global search functionality and clearing search results', async ({ page }) => {
+      const uniqueCompany = `SearchCorp ${Date.now()}`;
+      await page.goto('/');
+
+      try {
+        // Add a uniquely named job so we can search for it
+        await page.getByRole('button', { name: /add new job/i }).click();
+        const modal = page.locator('div').filter({ hasText: /add new job record/i }).first();
+        await modal.getByPlaceholder(/company \*/i).fill(uniqueCompany);
+        await modal.getByPlaceholder(/position \*/i).fill('Search Engineer');
+        await page.getByRole('button', { name: /^save job$/i }).click();
+
+        // Search across all buckets
+        const searchInput = page.getByPlaceholder(/search all buckets/i);
+        await searchInput.fill(uniqueCompany);
+        await page.getByRole('button', { name: /^search$/i }).click();
+
+        const row = page.getByRole('row').filter({ hasText: uniqueCompany }).first();
+        await expect(row).toBeVisible();
+
+        // Clear search
+        await searchInput.clear();
+        await page.getByRole('button', { name: /^search$/i }).click();
+        await expect(page.getByRole('row').filter({ hasText: uniqueCompany })).toBeVisible();
+      } finally {
+        const row = page.getByRole('row').filter({ hasText: uniqueCompany }).first();
+        if (await row.count() > 0) {
+          await row.getByRole('button', { name: /delete/i }).click();
+          await page.getByRole('button', { name: /confirm delete/i }).click();
+        }
+      }
+    });
+
+  test('Validate pagination controls and rows per page dropdown selection', async ({ page }) => {
+      await page.goto('/');
+      await expect(page.getByRole('heading', { name: /jobfinder/i })).toBeVisible();
+
+      // Verify pagination controls are present
+      const previousButton = page.getByRole('button', { name: /previous/i });
+      const nextButton = page.getByRole('button', { name: /next/i });
+      await expect(previousButton).toBeVisible();
+      await expect(nextButton).toBeVisible();
+
+      // Verify rows per page selector
+      const rowsSelect = page.getByRole('combobox').filter({ hasText: /255075100200/i }).first();
+      await expect(rowsSelect).toBeVisible();
+      await rowsSelect.selectOption('50');
+      await expect(rowsSelect).toHaveValue('50');
+    });
+
+  test('Validate inline job stage movement via Move To dropdown', async ({ page }) => {
+      const company = `MoveCorp ${Date.now()}`;
+      await page.goto('/');
+
+      const row = page.getByRole('row').filter({ hasText: company }).first();
+
+      try {
+        // Create job in New Jobs bucket
+        await page.getByRole('button', { name: /add new job/i }).click();
+        const modal = page.locator('div').filter({ hasText: /add new job record/i }).first();
+        await modal.getByPlaceholder(/company \*/i).fill(company);
+        await modal.getByPlaceholder(/position \*/i).fill('Pipeline Dev');
+        await page.getByRole('button', { name: /^save job$/i }).click();
+
+        await expect(row).toBeVisible();
+
+        // Move job to Applied bucket via row dropdown
+        const moveSelect = row.locator('select').first();
+        await moveSelect.selectOption({ label: 'Applied' });
+
+        // Switch to Applied tab and verify row is present there
+        await page.getByRole('button', { name: /^applied$/i }).click();
+        const appliedRow = page.getByRole('row').filter({ hasText: company }).first();
+        await expect(appliedRow).toBeVisible();
+      } finally {
+        // Cleanup: check in Applied tab or All tab
+        await page.getByRole('button', { name: /^all$/i }).click();
+        const cleanupRow = page.getByRole('row').filter({ hasText: company }).first();
+        if (await cleanupRow.count() > 0) {
+          await cleanupRow.getByRole('button', { name: /delete/i }).click();
+          await page.getByRole('button', { name: /confirm delete/i }).click();
+        }
+      }
+    });
+});
