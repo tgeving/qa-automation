@@ -495,7 +495,7 @@ def build_be_qa_prompt(
         "- For EVERY endpoint (GET, POST, PUT/PATCH, DELETE, bulk/move actions), add negative test specs for **bad payload** (missing/invalid fields, wrong types) and **bad ID / invalid path param in the URL** unless an equivalent test already exists in the suite.\n",
         "- NEVER put `import` / `from ... import` statements inside a fixture or test function.\n",
         "- Module-level `@pytest.fixture` functions MUST NEVER take `self`, and emit AT MOST ONE fixture in the test file.\n",
-        "- Include a `created_job` (or resource) fixture that creates a record, `yield`s it, and deletes it in cleanup (`finally` / after `yield`) for lifecycle tests.\n",
+        "- EVERY `test_*` method MUST have a clear one-line docstring describing what behavior and status code it verifies.\n",
         "- In tests, pass explicit/positional arguments matching the library method signatures, check `client.status_code == codes.ok` / `codes.created` on success, and assert `resp.status_code == codes.bad_request` / `codes.not_found` on errors.\n",
         "- Do NOT annotate pytest fixture parameters like `session` with `Session`, `requests.Session`, or `Any` (use plain `session`).\n",
         "- Always use `@pytest.fixture` (NEVER bare `@fixture`).\n",
@@ -644,7 +644,7 @@ def call_qa_architect_review(
         "  * Every method (including `__init__`) has a non-empty summary docstring and `Args:` with examples and defaults (no `Returns:`).\n"
         f"- SECOND block: `# FILE: {target_file.as_posix()}` with:\n"
         "  * AT MOST ONE module-level `@pytest.fixture` function (NO `self`, NO inline `import` statements inside fixtures).\n"
-        f"  * Class `{class_name}` passing arguments matching the library method signatures.\n\n"
+        f"  * Class `{class_name}` where EVERY `test_*` method has a clear one-line docstring describing what it verifies and passes arguments matching the library method signatures.\n\n"
         "## Hard Rules\n"
         "1. NEVER hardcode `/api/...` strings or call `requests.*` inside test methods.\n"
         "2. NEVER pass `base_url` or `api_base_url` when constructing library classes.\n"
@@ -846,6 +846,34 @@ def _default_summary_for_method(name: str) -> str:
         "move_job": "Move a job application record to another table.",
     }
     return fallbacks.get(name, f"Execute `{name}` against the API.")
+
+
+def _default_test_description(method_name: str) -> str:
+    """Generate a readable one-line test description from a test_* method name."""
+    cleaned = method_name[5:] if method_name.startswith("test_") else method_name
+    parts = [p for p in cleaned.split("_") if p]
+    if parts and parts[0] in ("jobs", "buckets", "api", "collections", "items", "bins"):
+        parts = parts[1:]
+    readable = " ".join(parts).strip() or "API behavior"
+    return f"Verify {readable}."
+
+
+def _ensure_test_docstring(dedented: str, method_name: str) -> str:
+    """Preserve an existing test docstring or insert a concise one-line description."""
+    try:
+        tree = ast.parse(dedented)
+    except SyntaxError:
+        return dedented
+    if not tree.body or not isinstance(tree.body[0], ast.FunctionDef):
+        return dedented
+    fn = tree.body[0]
+    existing = (ast.get_docstring(fn, clean=True) or "").strip()
+    if existing:
+        return dedented
+    doc_line = f'    """{_default_test_description(method_name)}"""'
+    lines = dedented.splitlines()
+    insert_at = fn.body[0].lineno - 1 if fn.body else len(lines)
+    return "\n".join(lines[:insert_at] + [doc_line] + lines[insert_at:])
 
 
 def _canonical_method_signature(method_name: str, existing_params: str) -> str | None:
@@ -1501,6 +1529,7 @@ def normalize_generated_method(dedented: str, raw_name: str, file_stem: str) -> 
             count=1,
         )
     cleaned = "\n".join(lines)
+    cleaned = _ensure_test_docstring(cleaned, normalized_name)
     return strip_unused_test_variables(cleaned)
 
 
