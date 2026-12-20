@@ -4,8 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
+import textwrap
 import urllib.error
 import urllib.request
 
@@ -104,9 +104,11 @@ def build_be_qa_prompt(
     qa_repo: Path,
     tests_subdir: str,
     openapi_url: str,
+    architect_doc_rel: str,
 ) -> str:
     openapi_paths = get_openapi_paths(openapi_url)
     master_doc = read_optional_file(qa_repo / "agents" / "prompts" / "qa_master.md")
+    architect_doc = read_optional_file(qa_repo / architect_doc_rel)
     conventions_doc = read_optional_file(qa_repo / "agents" / "CONVENTIONS.md")
     inventory_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_inventory.json")
     placement_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_placement_plan.json")
@@ -135,6 +137,9 @@ def build_be_qa_prompt(
         "2. Missing Test Specs (follow suite_placement_plan: update_existing | append | create_new_file)\n",
         "3. Testability Notes & Risks\n\n",
         "## Test Generation Guardrails\n",
+        "- STRICTLY follow the patterns, structure, fixtures, imports, naming, and assertions defined in **QA Architect Agent** and **Repository Conventions (`agents/CONVENTIONS.md`)** below.\n",
+        "- Match the existing repository test style (e.g., class-based `def test_...(self, ...):` methods vs standalone functions, existing fixtures/clients/constants). Do NOT emit standalone `def test_...():` without `self` if the target file/convention uses test classes.\n",
+        "- Never reference undefined constants or helpers (e.g., `VALID_TABLES`) unless they are explicitly defined in the generated snippet or imported from a file visible in the snapshot.\n",
         "- Prefer `append` / `update_existing` into an existing domain test file (such as `tests/jobtracker/api/test_jobs.py` for `/api/jobs/*` endpoints) over `create_new_file` unless `suite_placement_plan.json` explicitly calls for a new file or the scope is genuinely separate.\n",
         "- Always include `import requests` whenever using `requests.Session()`.\n",
         "- Always use UPPERCASE `requests.codes` constants (`codes.OK`, `codes.CREATED`, `codes.BAD_REQUEST`, `codes.UNPROCESSABLE_ENTITY`, `codes.NOT_FOUND`)—never lowercase `codes.ok`.\n",
@@ -142,9 +147,11 @@ def build_be_qa_prompt(
         "- Do NOT call unverified `JobsClient` methods (e.g., `get_all_jobs()`) or assume `.session` / `.base_url` exist unless explicitly shown in the snapshot. Use `requests.Session()` + `BASE_URL` directly for endpoints without a verified helper.\n",
         "- For `/api/jobs/move`, keep invalid-table checks (`400 BAD_REQUEST`) separate from DB `row_id` existence checks (`404 NOT_FOUND`), and always pass `row_id` as a string (`str(job_id)`).\n",
         "- Always clean up created records in `try...finally` blocks (matching across source/target buckets when moves occur).\n",
-        "- For `POST /api/scraper/run`, do NOT generate live LinkedIn-hitting regression tests AND do NOT use `monkeypatch.setattr(\"subprocess.run\", ...)` against a live HTTP server (`http://localhost:8000`), because pytest monkeypatching does not affect the separate FastAPI server process. Either mark it as manual/opt-in or explicitly note that mocking `subprocess.run` requires an in-process FastAPI `TestClient`.\n\n",
+        '- For `POST /api/scraper/run`, do NOT generate live LinkedIn-hitting regression tests AND do NOT use `monkeypatch.setattr("subprocess.run", ...)` against a live HTTP server (`http://localhost:8000`), because pytest monkeypatching does not affect the separate FastAPI server process. Either mark it as manual/opt-in or explicitly note that mocking `subprocess.run` requires an in-process FastAPI `TestClient`.\n\n',
         "## Reference: QA Master Agent\n",
         master_doc,
+        f"\n## Reference: QA Architect Agent (`{architect_doc_rel}`)\n",
+        architect_doc,
         "\n## Repository Conventions (`agents/CONVENTIONS.md`)\n",
         conventions_doc,
         "\n## Suite Inventory\n```json\n",
@@ -168,7 +175,7 @@ def call_gemini_llm(prompt: str) -> str:
 
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)"
         f"{model}:generateContent?key={api_key}"
     )
 
@@ -193,27 +200,46 @@ def extract_python_blocks(markdown: str) -> list[str]:
     return re.findall(r"```(?:python|py)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
 
 
-def extract_test_methods_from_blocks(blocks: list[str], existing_names: set[str]) -> list[str]:
+def extract_test_methods_from_blocks(
+    blocks: list[str],
+    existing_names: set[str],
+) -> tuple[list[str], int, int]:
+    """Return (added_methods, total_found, skipped_existing)."""
     added_methods: list[str] = []
-    for code in blocks:
+    total_found = 0
+    skipped_existing = 0
+
+    for idx, raw_code in enumerate(blocks, start=1):
+        code = textwrap.dedent(raw_code)
         try:
             tree = ast.parse(code)
-        except SyntaxError:
+        except SyntaxError as exc:
+            print(f"[WARN] Skipped Python block #{idx} due to SyntaxError: {exc}")
             continue
         lines = code.splitlines()
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                total_found += 1
                 if node.name in existing_names:
+                    skipped_existing += 1
                     continue
                 start = node.lineno - 1
                 end = node.end_lineno or len(lines)
                 snippet = "\n".join(lines[start:end])
-                # Normalize indentation to 4 spaces (method inside TestJobs)
-                dedented = "\n".join(line[4:] if line.startswith("    ") else line for line in snippet.splitlines())
-                indented = "\n".join("    " + line if line.strip() else "" for line in dedented.splitlines())
+                dedented = textwrap.dedent(snippet)
+                # Ensure methods inserted inside a class accept `self`
+                if re.match(r"^def test_[A-Za-z0-9_]+\(\s*\):", dedented):
+                    dedented = re.sub(
+                        r"^(def test_[A-Za-z0-9_]+\()\s*\):",
+                        r"\1self):",
+                        dedented,
+                        count=1,
+                    )
+                indented = textwrap.indent(dedented, "    ")
                 added_methods.append(indented)
                 existing_names.add(node.name)
-    return added_methods
+
+    return added_methods, total_found, skipped_existing
 
 
 def apply_be_tests_to_file(
@@ -221,38 +247,54 @@ def apply_be_tests_to_file(
     audit_markdown: str,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
-    if not target_file.exists():
-        return False, f"Target test file not found: {target_file}"
-
-    original = target_file.read_text(encoding="utf-8")
+    file_existed = target_file.exists()
+    original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_names = set(re.findall(r"def (test_[A-Za-z0-9_]+)\s*\(", original))
 
     blocks = extract_python_blocks(audit_markdown)
-    new_methods = extract_test_methods_from_blocks(blocks, existing_names)
+    new_methods, total_found, skipped_existing = extract_test_methods_from_blocks(blocks, existing_names)
     if not new_methods:
-        return False, "No new Python test methods found in audit output."
+        if total_found == 0:
+            return False, f"No parseable Python test_* methods found in audit output ({len(blocks)} code block(s) scanned)."
+        return (
+            True,
+            f"No new Python test methods to append to {target_file} "
+            f"({skipped_existing}/{total_found} already present).",
+        )
 
-    updated = original
-    if "import os" not in updated:
-        updated = "import os\n" + updated
-    if "import requests" not in updated:
-        updated = "import requests\n" + updated
-    if "BASE_URL =" not in updated:
-        anchor = "from tests.jobtracker.lib.jobs import JobsClient\n"
-        base_url_line = 'BASE_URL = os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")\n\n'
-        if anchor in updated:
-            updated = updated.replace(anchor, anchor + "\n" + base_url_line, 1)
-        else:
-            updated = base_url_line + updated
-
-    addition = "\n\n" + "\n\n".join(new_methods) + "\n"
-    updated = updated.rstrip() + addition
+    if not file_existed:
+        updated = (
+            "import os\n"
+            "import requests\n"
+            "from requests import codes\n\n"
+            'BASE_URL = os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")\n\n\n'
+            "class TestJobsCoverageExtended:\n"
+            + "\n\n".join(new_methods)
+            + "\n"
+        )
+        action = "Created"
+    else:
+        updated = original
+        if "import os" not in updated:
+            updated = "import os\n" + updated
+        if "import requests" not in updated:
+            updated = "import requests\n" + updated
+        if "BASE_URL =" not in updated:
+            anchor = "from tests.jobtracker.lib.jobs import JobsClient\n"
+            base_url_line = 'BASE_URL = os.getenv("JOBTRACKER_API_URL", "http://localhost:8000").rstrip("/")\n\n'
+            if anchor in updated:
+                updated = updated.replace(anchor, anchor + "\n" + base_url_line, 1)
+            else:
+                updated = base_url_line + updated
+        addition = "\n\n" + "\n\n".join(new_methods) + "\n"
+        updated = updated.rstrip() + addition
+        action = "Appended"
 
     if dry_run:
-        return True, f"[DRY-RUN] Would append {len(new_methods)} test(s) to {target_file}"
+        verb = "create" if not file_existed else "append"
+        return True, f"[DRY-RUN] Would {verb} {len(new_methods)} test(s) in {target_file}"
 
-    backup_path = target_file.with_suffix(target_file.suffix + ".bak")
-    shutil.copy2(target_file, backup_path)
+    target_file.parent.mkdir(parents=True, exist_ok=True)
     target_file.write_text(updated, encoding="utf-8")
 
     compile_res = subprocess.run(
@@ -261,10 +303,13 @@ def apply_be_tests_to_file(
         text=True,
     )
     if compile_res.returncode != 0:
-        shutil.copy2(backup_path, target_file)
-        return False, f"py_compile failed; restored backup. STDERR:\n{compile_res.stderr}"
+        if file_existed:
+            target_file.write_text(original, encoding="utf-8")
+        else:
+            target_file.unlink(missing_ok=True)
+        return False, f"py_compile failed; rolled back {target_file}:\n{compile_res.stderr}"
 
-    return True, f"Appended {len(new_methods)} test(s) to {target_file} (backup: {backup_path.name})"
+    return True, f"{action} {len(new_methods)} test(s) in {target_file}"
 
 
 def main() -> None:
@@ -274,10 +319,16 @@ def main() -> None:
     parser.add_argument("--qa-repo", default=".")
     parser.add_argument("--tests-subdir", default="tests/jobtracker/api")
     parser.add_argument("--openapi-url", default="http://localhost:8000/openapi.json")
+    parser.add_argument(
+        "--architect-doc",
+        default="agents/prompts/qa_architect.md",
+        help="Path (relative to qa-repo) to the qa_architect agent prompt/conventions doc.",
+    )
     parser.add_argument("--out", default="")
+    parser.add_argument("--skip-llm", action="store_true", help="Reuse existing --out markdown file instead of calling Gemini.")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--apply", action="store_true", help="Append generated tests into target pytest file.")
-    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test insertion without modifying files.")
+    parser.add_argument("--apply", action="store_true", help="Create or append generated tests into target pytest file.")
+    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test changes without modifying files.")
     parser.add_argument("--target-file", default="tests/jobtracker/api/test_jobs.py")
     args = parser.parse_args()
 
@@ -285,26 +336,33 @@ def main() -> None:
     be_repo = Path(args.be_repo).resolve()
     load_env_file(qa_repo / ".env")
 
-    prompt = build_be_qa_prompt(
-        repo=args.repo,
-        be_repo=be_repo,
-        qa_repo=qa_repo,
-        tests_subdir=args.tests_subdir,
-        openapi_url=args.openapi_url,
-    )
-
-    if args.dry_run:
-        print(prompt)
-        return
-
-    markdown = call_gemini_llm(prompt)
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(markdown, encoding="utf-8")
-        print(f"Wrote audit to {out_path}")
+    if args.skip_llm:
+        if not args.out or not Path(args.out).exists():
+            raise SystemExit("--skip-llm requires --out pointing to an existing markdown file.")
+        markdown = Path(args.out).read_text(encoding="utf-8")
+        print(f"Reusing existing audit from {args.out}")
     else:
-        print(markdown)
+        prompt = build_be_qa_prompt(
+            repo=args.repo,
+            be_repo=be_repo,
+            qa_repo=qa_repo,
+            tests_subdir=args.tests_subdir,
+            openapi_url=args.openapi_url,
+            architect_doc_rel=args.architect_doc,
+        )
+
+        if args.dry_run:
+            print(prompt)
+            return
+
+        markdown = call_gemini_llm(prompt)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(markdown, encoding="utf-8")
+            print(f"Wrote audit to {out_path}")
+        else:
+            print(markdown)
 
     if args.apply or args.apply_dry_run:
         target_path = (qa_repo / args.target_file).resolve()

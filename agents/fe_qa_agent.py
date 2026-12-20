@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import urllib.error
 import urllib.request
@@ -227,51 +226,70 @@ def apply_fe_tests_to_file(
     audit_markdown: str,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
-    if not target_file.exists():
-        return False, f"Target spec file not found: {target_file}"
-
-    original = target_file.read_text(encoding="utf-8")
+    file_existed = target_file.exists()
+    original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_titles = set(re.findall(r"test\(\s*(['\"])(.*?)\1", original))
 
     blocks = extract_ts_blocks(audit_markdown)
     new_tests = extract_playwright_tests(blocks, existing_titles)
     if not new_tests:
-        return False, "No new Playwright test(...) blocks found in audit output."
-
-    close_idx = original.rfind("});")
-    if close_idx == -1:
-        return False, f"Could not find closing '}});' in {target_file}"
+        if file_existed:
+            return True, f"No new Playwright test(...) blocks to append to {target_file} (all already present)."
+        return False, "No Playwright test(...) blocks found in audit output to create target spec."
 
     new_describe = (
         "test.describe('Jobs — AI-Generated Coverage', () => {\n"
         + "\n\n".join(new_tests)
         + "\n});\n"
     )
-    updated = original.rstrip() + "\n\n" + new_describe
+
+    if not file_existed:
+        updated = "import { test, expect } from '@playwright/test';\n\n" + new_describe
+        action = "Created"
+    elif "test.describe('Jobs — AI-Generated Coverage'" in original:
+        close_idx = original.rfind("});")
+        if close_idx == -1:
+            return False, f"Could not find closing '}});' in {target_file}"
+        insertion = "\n\n" + "\n\n".join(new_tests) + "\n"
+        updated = original[:close_idx] + insertion + original[close_idx:]
+        action = "Appended"
+    else:
+        updated = original.rstrip() + "\n\n" + new_describe
+        action = "Appended"
 
     if dry_run:
-        return True, f"[DRY-RUN] Would append {len(new_tests)} test(s) to {target_file}"
+        verb = "create" if not file_existed else "append"
+        return True, f"[DRY-RUN] Would {verb} {len(new_tests)} test(s) in {target_file}"
 
-    backup_path = target_file.with_suffix(target_file.suffix + ".bak")
-    shutil.copy2(target_file, backup_path)
+    target_file.parent.mkdir(parents=True, exist_ok=True)
     target_file.write_text(updated, encoding="utf-8")
 
-    tsc_path = shutil.which("npx")
-    if tsc_path:
+    repo_root = target_file.parent.parent.parent.parent
+    local_tsc = repo_root / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")
+    if local_tsc.exists():
         tsc_res = subprocess.run(
-            [tsc_path, "tsc", "--noEmit"],
-            cwd=str(target_file.parent.parent.parent.parent),
+            [str(local_tsc), "--noEmit"],
+            cwd=str(repo_root),
             capture_output=True,
             text=True,
         )
         if tsc_res.returncode != 0:
+            if file_existed:
+                target_file.write_text(original, encoding="utf-8")
+            else:
+                target_file.unlink(missing_ok=True)
             return (
-                True,
-                f"Appended {len(new_tests)} test(s) to {target_file} (backup: {backup_path.name}), "
-                f"but tsc reported warnings/errors:\n{tsc_res.stdout}\n{tsc_res.stderr}",
+                False,
+                f"tsc --noEmit failed; rolled back {target_file}:\n{tsc_res.stdout}\n{tsc_res.stderr}",
             )
+    else:
+        return (
+            True,
+            f"{action} {len(new_tests)} test(s) in {target_file} "
+            "(skipped tsc --noEmit: TypeScript not installed locally)",
+        )
 
-    return True, f"Appended {len(new_tests)} test(s) to {target_file} (backup: {backup_path.name})"
+    return True, f"{action} {len(new_tests)} test(s) in {target_file}"
 
 
 def main() -> None:
@@ -283,8 +301,8 @@ def main() -> None:
     parser.add_argument("--app-url", default="http://localhost:5173")
     parser.add_argument("--out", default="")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--apply", action="store_true", help="Insert generated tests into target spec file.")
-    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test insertion without modifying files.")
+    parser.add_argument("--apply", action="store_true", help="Create or append generated tests into target spec file.")
+    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test changes without modifying files.")
     parser.add_argument("--target-file", default="tests/jobtracker/e2e/jobs.spec.ts")
     args = parser.parse_args()
 
