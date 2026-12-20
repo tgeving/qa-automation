@@ -208,11 +208,14 @@ def extract_playwright_tests(blocks: list[str], existing_titles: set[str]) -> li
                 elif ch == "}":
                     brace_depth -= 1
                     if in_body and brace_depth == 0:
-                        tail = block[i + 1 : i + 4]
-                        end_idx = i + 3 if tail == ");" else i + 1
+                        tail = block[i + 1 : i + 20]
+                        close_match = re.match(r"\s*\)\s*;?", tail)
+                        end_idx = i + 1 + close_match.end() if close_match else i + 1
                         break
             if end_idx is not None:
                 snippet = block[start:end_idx].strip()
+                if not snippet.endswith("});"):
+                    snippet = snippet.rstrip(";") + ");" if snippet.endswith(")") else snippet + ");"
                 indented = "\n".join("  " + line if line.strip() else "" for line in snippet.splitlines())
                 added.append(indented)
                 existing_titles.add(title)
@@ -239,11 +242,15 @@ def apply_fe_tests_to_file(
     if close_idx == -1:
         return False, f"Could not find closing '}});' in {target_file}"
 
-    insertion = "\n\n" + "\n\n".join(new_tests) + "\n"
-    updated = original[:close_idx] + insertion + original[close_idx:]
+    new_describe = (
+        "test.describe('Jobs — AI-Generated Coverage', () => {\n"
+        + "\n\n".join(new_tests)
+        + "\n});\n"
+    )
+    updated = original.rstrip() + "\n\n" + new_describe
 
     if dry_run:
-        return True, f"[DRY-RUN] Would insert {len(new_tests)} test(s) into {target_file}"
+        return True, f"[DRY-RUN] Would append {len(new_tests)} test(s) to {target_file}"
 
     backup_path = target_file.with_suffix(target_file.suffix + ".bak")
     shutil.copy2(target_file, backup_path)
@@ -260,11 +267,11 @@ def apply_fe_tests_to_file(
         if tsc_res.returncode != 0:
             return (
                 True,
-                f"Inserted {len(new_tests)} test(s) into {target_file} (backup: {backup_path.name}), "
+                f"Appended {len(new_tests)} test(s) to {target_file} (backup: {backup_path.name}), "
                 f"but tsc reported warnings/errors:\n{tsc_res.stdout}\n{tsc_res.stderr}",
             )
 
-    return True, f"Inserted {len(new_tests)} test(s) into {target_file} (backup: {backup_path.name})"
+    return True, f"Appended {len(new_tests)} test(s) to {target_file} (backup: {backup_path.name})"
 
 
 def main() -> None:
