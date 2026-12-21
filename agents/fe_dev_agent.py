@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
@@ -232,11 +233,13 @@ def build_fe_qa_prompt(
     return "".join(parts)
 
 
-def call_gemini_llm(prompt: str) -> str:
-    """Call Gemini `generateContent` and return the combined text response.
+def call_gemini_llm(prompt: str, max_retries: int = 3, timeout: int = 60) -> str:
+    """Call Gemini `generateContent` with exponential backoff on 429/503.
 
     Args:
         prompt (str): Prompt text sent to the model.
+        max_retries (int): Maximum number of attempts on transient HTTP errors.
+        timeout (int): Request timeout in seconds.
     """
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -255,8 +258,20 @@ def call_gemini_llm(prompt: str) -> str:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+
+    data: dict = {}
+    for attempt in range(max_retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as e:
+            if e.code in (429, 503) and attempt < max_retries - 1:
+                wait = 2**attempt
+                print(f"[Gemini] HTTP {e.code}, retrying in {wait}s ({attempt + 1}/{max_retries})...")
+                time.sleep(wait)
+                continue
+            raise
 
     candidates = data.get("candidates", [])
     if not candidates:
@@ -274,6 +289,18 @@ def extract_ts_blocks(markdown: str) -> list[str]:
     return re.findall(r"```(?:typescript|ts)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
 
 
+def normalize_playwright_test_block(snippet: str) -> str:
+    """Ensure a single Playwright `test(...)` block ends cleanly with `});`."""
+    cleaned = snippet.strip()
+    if not cleaned:
+        return cleaned
+    if cleaned.endswith("}") and not cleaned.endswith("});"):
+        cleaned = cleaned[:-1] + "});"
+    elif cleaned.endswith("})") and not cleaned.endswith("});"):
+        cleaned = cleaned + ";"
+    return cleaned
+
+
 def extract_playwright_tests(blocks: list[str], existing_titles: set[str]) -> list[str]:
     """Extract deduplicated Playwright `test(...)` blocks from TypeScript snippets.
 
@@ -282,6 +309,7 @@ def extract_playwright_tests(blocks: list[str], existing_titles: set[str]) -> li
         existing_titles (set[str]): Set of already-present test titles (mutated in place).
     """
     added: list[str] = []
+    existing_lower = {t.strip().lower() for t in existing_titles}
     pattern = re.compile(
         r"test\(\s*(['\"])(.*?)\1\s*,\s*async\s*\(\s*\{\s*page\s*\}\s*\)\s*=>\s*\{",
         re.DOTALL,
@@ -289,7 +317,7 @@ def extract_playwright_tests(blocks: list[str], existing_titles: set[str]) -> li
     for block in blocks:
         for match in pattern.finditer(block):
             title = match.group(2).strip()
-            if title in existing_titles:
+            if title.lower() in existing_lower:
                 continue
             start = match.start()
             brace_depth = 0
@@ -308,30 +336,129 @@ def extract_playwright_tests(blocks: list[str], existing_titles: set[str]) -> li
                         end_idx = i + 1 + close_match.end() if close_match else i + 1
                         break
             if end_idx is not None:
-                snippet = block[start:end_idx].strip()
-                if not snippet.endswith("});"):
-                    snippet = snippet.rstrip(";") + ");" if snippet.endswith(")") else snippet + ");"
+                snippet = normalize_playwright_test_block(block[start:end_idx])
                 indented = "\n".join("  " + line if line.strip() else "" for line in snippet.splitlines())
                 added.append(indented)
+                existing_lower.add(title.lower())
                 existing_titles.add(title)
     return added
+
+def run_playwright_list_check(target_file: Path, cwd: Path) -> tuple[bool, str]:
+    """Validate Playwright spec syntax via `--list` using a cwd-relative path."""
+    npx = shutil.which("npx") or ("npx.cmd" if os.name == "nt" else "npx")
+    try:
+        rel_target = target_file.resolve().relative_to(cwd.resolve()).as_posix()
+    except ValueError:
+        rel_target = target_file.resolve().as_posix()
+
+    res = subprocess.run(
+        [npx, "playwright", "test", rel_target, "--list"],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+    )
+    output = (res.stdout or "") + "\n" + (res.stderr or "")
+    combined = output.strip()
+
+    if res.returncode != 0:
+        return False, combined
+    if "Total: 0 tests in 0 files" in combined:
+        return False, f"Playwright matched 0 files for '{rel_target}':\n{combined}"
+    return True, combined
+
+def repair_missing_test_closings(content: str, error_line: int | None = None) -> tuple[str, bool]:
+    """Repair `test(...)` blocks that ended with `}` instead of `});`."""
+    lines = content.splitlines()
+    changed = False
+
+    if error_line and 1 <= error_line <= len(lines):
+        for idx in range(max(0, error_line - 5), min(len(lines), error_line)):
+            if lines[idx].strip() == "}" and idx + 1 < len(lines):
+                nxt = lines[idx + 1].lstrip()
+                if nxt.startswith("test(") or nxt.startswith("test.describe("):
+                    lines[idx] = lines[idx].replace("}", "});", 1)
+                    changed = True
+
+    for idx in range(len(lines) - 1):
+        if lines[idx].strip() == "}" and lines[idx + 1].lstrip().startswith("test("):
+            lines[idx] = lines[idx].replace("}", "});", 1)
+            changed = True
+
+    trailing = "\n" if content.endswith("\n") else ""
+    return ("\n".join(lines) + trailing), changed
+
+
+def heal_spec_file_if_needed(
+    target_file: Path,
+    original_content: str,
+    file_existed: bool,
+    cwd: Path,
+    max_attempts: int = 2,
+) -> tuple[bool, str]:
+    """Run Playwright `--list` gate, auto-repair syntax errors, or roll back."""
+    last_output = ""
+    for attempt in range(max_attempts + 1):
+        ok, output = run_playwright_list_check(target_file, cwd)
+        last_output = output
+        if ok:
+            suffix = f" (self-healed in {attempt} retry)" if attempt else ""
+            return True, f"validated {target_file.name} with playwright --list{suffix}"
+
+        line_match = re.search(r":(\d+):\d+", output)
+        err_line = int(line_match.group(1)) if line_match else None
+        current = target_file.read_text(encoding="utf-8")
+        repaired, changed = repair_missing_test_closings(current, err_line)
+
+        if changed and attempt < max_attempts:
+            print(f"[SELF-HEAL] Repaired missing `);` near line {err_line} (attempt {attempt + 1})")
+            target_file.write_text(repaired, encoding="utf-8")
+            continue
+
+        if attempt < max_attempts and os.getenv("GEMINI_API_KEY"):
+            patch_prompt = (
+                "Fix the TypeScript/Playwright syntax error in this spec file. "
+                "Return ONLY the full corrected file inside a ```ts fence.\n\n"
+                f"Error:\n{output[-2000:]}\n\nFile:\n{current}"
+            )
+            try:
+                fixed_md = call_gemini_llm(patch_prompt, max_retries=2)
+                blocks = extract_ts_blocks(fixed_md)
+                if blocks:
+                    print(f"[SELF-HEAL] Applied LLM syntax patch (attempt {attempt + 1})")
+                    target_file.write_text(blocks[0].strip() + "\n", encoding="utf-8")
+                    continue
+            except Exception as exc:
+                print(f"[SELF-HEAL] LLM syntax patch failed: {exc}")
+        break
+
+    if file_existed:
+        target_file.write_text(original_content, encoding="utf-8")
+    else:
+        target_file.unlink(missing_ok=True)
+    return False, f"Playwright validation failed; rolled back {target_file}:\n{last_output}"
 
 
 def apply_fe_tests_to_file(
     target_file: Path,
     audit_markdown: str,
     dry_run: bool = False,
+    target_describe: str = "Jobs — AI-Generated Coverage",
 ) -> tuple[bool, str]:
-    """Create or append Playwright tests in `target_file` with optional `tsc --noEmit` rollback.
+    """Create or append Playwright tests in `target_file` with self-healing validation and rollback.
 
     Args:
         target_file (Path): Destination `.spec.ts` file.
         audit_markdown (str): Markdown response containing TypeScript test blocks.
         dry_run (bool): Preview changes without writing to disk. Defaults to False.
+        target_describe (str): Name of the `test.describe` block to append into.
     """
     file_existed = target_file.exists()
     original = target_file.read_text(encoding="utf-8") if file_existed else ""
-    existing_titles = set(re.findall(r"test\(\s*(['\"])(.*?)\1", original))
+
+    existing_titles = {
+        m.group(2).strip()
+        for m in re.finditer(r"test(?:\.only|\.skip)?\(\s*(['\"`])(.+?)\1", original)
+    }
 
     blocks = extract_ts_blocks(audit_markdown)
     new_tests = extract_playwright_tests(blocks, existing_titles)
@@ -341,7 +468,7 @@ def apply_fe_tests_to_file(
         return False, "No Playwright test(...) blocks found in audit output to create target spec."
 
     new_describe = (
-        "test.describe('Jobs — AI-Generated Coverage', () => {\n"
+        f"test.describe('{target_describe}', () => {{\n"
         + "\n\n".join(new_tests)
         + "\n});\n"
     )
@@ -349,16 +476,31 @@ def apply_fe_tests_to_file(
     if not file_existed:
         updated = "import { test, expect } from '@playwright/test';\n\n" + new_describe
         action = "Created"
-    elif "test.describe('Jobs — AI-Generated Coverage'" in original:
-        close_idx = original.rfind("});")
-        if close_idx == -1:
-            return False, f"Could not find closing '}});' in {target_file}"
-        insertion = "\n\n" + "\n\n".join(new_tests) + "\n"
-        updated = original[:close_idx] + insertion + original[close_idx:]
-        action = "Appended"
     else:
-        updated = original.rstrip() + "\n\n" + new_describe
-        action = "Appended"
+        describe_pattern = re.compile(
+            rf"""test\.describe\(\s*(['"`]){re.escape(target_describe)}\1\s*,\s*\(\s*\)\s*=>\s*\{{"""
+        )
+        match = describe_pattern.search(original)
+        if match:
+            start_brace = original.find("{", match.start())
+            depth = 0
+            close_idx = -1
+            for i in range(start_brace, len(original)):
+                if original[i] == "{":
+                    depth += 1
+                elif original[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = i
+                        break
+            if close_idx == -1:
+                return False, f"Could not find closing brace for '{target_describe}' in {target_file}"
+            insertion = "\n\n" + "\n\n".join(new_tests) + "\n"
+            updated = original[:close_idx].rstrip() + insertion + original[close_idx:]
+            action = "Appended"
+        else:
+            updated = original.rstrip() + "\n\n" + new_describe
+            action = "Appended"
 
     if dry_run:
         verb = "create" if not file_existed else "append"
@@ -368,6 +510,10 @@ def apply_fe_tests_to_file(
     target_file.write_text(updated, encoding="utf-8")
 
     repo_root = target_file.parent.parent.parent.parent
+    ok, heal_msg = heal_spec_file_if_needed(target_file, original, file_existed, cwd=repo_root)
+    if not ok:
+        return False, heal_msg
+
     local_tsc = repo_root / "node_modules" / ".bin" / ("tsc.cmd" if os.name == "nt" else "tsc")
     if local_tsc.exists():
         tsc_res = subprocess.run(
@@ -385,14 +531,13 @@ def apply_fe_tests_to_file(
                 False,
                 f"tsc --noEmit failed; rolled back {target_file}:\n{tsc_res.stdout}\n{tsc_res.stderr}",
             )
-    else:
-        return (
-            True,
-            f"{action} {len(new_tests)} test(s) in {target_file} "
-            "(skipped tsc --noEmit: TypeScript not installed locally)",
-        )
+        return True, f"{action} {len(new_tests)} test(s) in {target_file} ({heal_msg}, tsc --noEmit passed)"
 
-    return True, f"{action} {len(new_tests)} test(s) in {target_file}"
+    return (
+        True,
+        f"{action} {len(new_tests)} test(s) in {target_file} "
+        f"({heal_msg}; skipped tsc --noEmit: TypeScript not installed locally)",
+    )
 
 
 def main() -> None:
