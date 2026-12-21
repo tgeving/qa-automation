@@ -88,7 +88,7 @@ test.describe('Jobs — Unemployment Checkbox & Column', () => {
       // Verify pipeline metric chart bars are rendered
       await expect(page.locator('#jmNewJobs')).toBeVisible();
       await expect(page.locator('#jmApplied')).toBeVisible();
-    }
+  });
 
   test('Validate user can add, edit, and delete a job record successfully', async ({ page }) => {
       const company = `TestCorp ${Date.now()}`;
@@ -128,7 +128,7 @@ test.describe('Jobs — Unemployment Checkbox & Column', () => {
           await expect(row).not.toBeVisible();
         }
       }
-    }
+  });
 
   test('Validate Run Scraper modal triggers mocked API request and closes correctly', async ({ page }) => {
       // Mock the scraper execution endpoint
@@ -155,7 +155,7 @@ test.describe('Jobs — Unemployment Checkbox & Column', () => {
 
       // Verify modal closes
       await expect(scraperModalHeading).not.toBeVisible();
-    }
+  });
 });
 
 test.describe('Jobs — AI-Generated Coverage', () => {
@@ -190,7 +190,7 @@ test.describe('Jobs — AI-Generated Coverage', () => {
           await page.getByRole('button', { name: /confirm delete/i }).click();
         }
       }
-    });
+  });
 
   test('Validate pagination controls and rows per page dropdown selection', async ({ page }) => {
       await page.goto('/');
@@ -207,7 +207,7 @@ test.describe('Jobs — AI-Generated Coverage', () => {
       await expect(rowsSelect).toBeVisible();
       await rowsSelect.selectOption('50');
       await expect(rowsSelect).toHaveValue('50');
-    });
+  });
 
   test('Validate inline job stage movement via Move To dropdown', async ({ page }) => {
       const company = `MoveCorp ${Date.now()}`;
@@ -242,5 +242,87 @@ test.describe('Jobs — AI-Generated Coverage', () => {
           await page.getByRole('button', { name: /confirm delete/i }).click();
         }
       }
-    });
+  });
+
+  test('Validate Add/Edit Job modal validation and cancel behavior', async ({ page }) => {
+      await page.goto('/');
+
+      // Open Add Job modal and attempt to submit empty form
+      await page.getByRole('button', { name: /add new job/i }).click();
+      const modal = page.locator('div').filter({ hasText: /add new job record/i }).first();
+      await modal.getByRole('button', { name: /^save job$/i }).click();
+
+      // Verify modal remains open due to HTML5 required fields
+      await expect(modal).toBeVisible();
+
+      // Cancel modal
+      await modal.getByRole('button', { name: /cancel/i }).click();
+      await expect(modal).not.toBeVisible();
+  });
+
+  test('Validate Confirm Delete modal cancel behavior leaves job intact', async ({ page }) => {
+      const company = `CancelDelete ${Date.now()}`;
+      await page.goto('/');
+
+      const row = page.getByRole('row').filter({ hasText: company }).first();
+
+      try {
+        // Add a job
+        await page.getByRole('button', { name: /add new job/i }).click();
+        const modal = page.locator('div').filter({ hasText: /add new job record/i }).first();
+        await modal.getByPlaceholder(/company \*/i).fill(company);
+        await modal.getByPlaceholder(/position \*/i).fill('Tester');
+        await page.getByRole('button', { name: /^save job$/i }).click();
+        await expect(row).toBeVisible();
+
+        // Click delete, then cancel
+        await row.getByRole('button', { name: /delete/i }).click();
+        const deleteModal = page.locator('div').filter({ hasText: /confirm deletion/i }).first();
+        await expect(deleteModal).toBeVisible();
+        await deleteModal.getByRole('button', { name: /cancel/i }).click();
+        await expect(deleteModal).not.toBeVisible();
+
+        // Verify row is still present
+        await expect(row).toBeVisible();
+      } finally {
+        if (await row.count() > 0) {
+          await row.getByRole('button', { name: /delete/i }).click();
+          await page.getByRole('button', { name: /confirm delete/i }).click();
+        }
+      }
+  });
+
+  test('Validate scraper modal platform selection and headless toggle configurations', async ({ page }) => {
+      await page.route('**/api/scraper/run', async (route) => {
+        const requestBody = route.request().postDataJSON();
+        expect(requestBody.platform).toBe('indeed');
+        expect(requestBody.headless).toBe(true);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ success: true, message: 'Indeed scraper executed' }),
+        });
+      });
+
+      await page.goto('/');
+
+      // Open scraper modal (supports both button labels from RunScraperModal / scraperManager)
+      await page.getByRole('button', { name: /run scraper/i }).first().click();
+      const scraperModal = page.locator('div').filter({ hasText: /run job scraper|configure automated scraper/i }).first();
+      await expect(scraperModal).toBeVisible();
+
+      // Select platform and headless toggle
+      const platformSelect = scraperModal.locator('select').first();
+      await platformSelect.selectOption({ label: 'Indeed' });
+
+      const headlessCheckbox = scraperModal.getByRole('checkbox', { name: /headless/i });
+      if (!(await headlessCheckbox.isChecked())) {
+        await headlessCheckbox.check();
+      }
+
+      await scraperModal.getByPlaceholder(/e\.q\.|search target|search parameter/i).fill('Remote Python Developer');
+      await scraperModal.getByRole('button', { name: /execute scraper|execute/i }).click();
+
+      await expect(scraperModal).not.toBeVisible();
+  });
 });
