@@ -3,13 +3,18 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import urllib.error
 import urllib.request
 
 
 def load_env_file(env_path: Path) -> None:
-    """Load key=value pairs from .env without overriding existing env vars."""
+    """Load key=value pairs from .env without overriding existing env vars.
+
+    Args:
+        env_path (Path): Path to the `.env` file to read.
+    """
     if not env_path.exists():
         return
     for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -34,7 +39,15 @@ def collect_files_snapshot(
     max_total_chars: int = 50000,
     include_exts: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".json", ".md"),
 ) -> str:
-    """Collect a capped snapshot of source or test files under root."""
+    """Collect a capped snapshot of source or test files under root.
+
+    Args:
+        root (Path): Directory to scan.
+        max_files (int): Maximum number of files to include. Defaults to 16.
+        max_chars_per_file (int): Maximum characters per file before truncation. Defaults to 12000.
+        max_total_chars (int): Maximum total characters across the snapshot. Defaults to 50000.
+        include_exts (tuple[str, ...]): File extensions to collect.
+    """
     if not root.exists():
         return f"(Directory not found: {root})"
 
@@ -83,9 +96,55 @@ def collect_files_snapshot(
 
 
 def read_optional_file(path: Path) -> str:
+    """Read a file if it exists, otherwise return a placeholder message.
+
+    Args:
+        path (Path): Target file path.
+    """
     if not path.exists():
         return f"(Not found: {path})"
     return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def fetch_fe_dev_inventory(fe_repo: Path, branch: str = "master") -> dict[str, list[str]]:
+    """Query `fe_dev_agent` for frontend components, test IDs, and recent changes.
+
+    Args:
+        fe_repo (Path): Path to the frontend repository.
+        branch (str): Git branch to inspect for recent changes. Defaults to "master".
+    """
+    try:
+        import fe_dev_agent
+
+        if hasattr(fe_dev_agent, "get_ui_inventory"):
+            return fe_dev_agent.get_ui_inventory(fe_repo=fe_repo, branch=branch)
+    except Exception as exc:
+        print(f"[INFO] fe_dev_agent handoff unavailable ({exc}); using local snapshot only.")
+    return {"components": [], "test_ids": [], "recent_changes": []}
+
+
+def find_uncovered_ui_items(
+    components: list[str],
+    test_ids: list[str],
+    existing_e2e_snapshot: str,
+) -> list[str]:
+    """Identify frontend components or `data-testid`s not referenced in Playwright specs.
+
+    Args:
+        components (list[str]): Component file paths reported by `fe_dev_agent`.
+        test_ids (list[str]): `data-testid` values reported by `fe_dev_agent`.
+        existing_e2e_snapshot (str): Snapshot text of existing Playwright `.spec.ts` files.
+    """
+    lower_snap = existing_e2e_snapshot.lower()
+    uncovered: list[str] = []
+    for tid in test_ids:
+        if tid.lower() not in lower_snap:
+            uncovered.append(f"data-testid: `{tid}`")
+    for comp in components:
+        stem = Path(comp).stem.lower()
+        if stem not in lower_snap and stem not in {"main", "index", "app"}:
+            uncovered.append(f"component: `{comp}`")
+    return uncovered
 
 
 def build_fe_qa_prompt(
@@ -94,7 +153,18 @@ def build_fe_qa_prompt(
     qa_repo: Path,
     tests_subdir: str,
     app_url: str,
+    fe_branch: str = "master",
 ) -> str:
+    """Build the FE QA audit prompt enriched with `fe_dev_agent` inventory diffs.
+
+    Args:
+        repo (str): Frontend repository identifier.
+        fe_repo (Path): Path to the frontend repository.
+        qa_repo (Path): Path to the QA repository root.
+        tests_subdir (str): Subdirectory containing Playwright tests.
+        app_url (str): Base URL where the frontend app runs.
+        fe_branch (str): Git branch inspected by `fe_dev_agent`. Defaults to "master".
+    """
     master_doc = read_optional_file(qa_repo / "agents" / "prompts" / "qa_master.md")
     conventions_doc = read_optional_file(qa_repo / "agents" / "CONVENTIONS.md")
     inventory_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_inventory.json")
@@ -114,13 +184,34 @@ def build_fe_qa_prompt(
         max_total_chars=30000,
     )
 
+    fe_inventory = fetch_fe_dev_inventory(fe_repo, branch=fe_branch)
+    uncovered_ui = find_uncovered_ui_items(
+        fe_inventory.get("components", []),
+        fe_inventory.get("test_ids", []),
+        qa_snapshot,
+    )
+    uncovered_ui_text = (
+        "\n".join(f"- {item}" for item in uncovered_ui)
+        if uncovered_ui
+        else "(All reported components/test IDs appear referenced)"
+    )
+    recent_fe_text = (
+        "\n".join(f"- {c}" for c in fe_inventory.get("recent_changes", []))
+        if fe_inventory.get("recent_changes")
+        else "(None reported)"
+    )
+
     parts = [
         "# Role: FE QA Agent (`jobtracker-frontend`)\n\n",
         f"Audit React/Vite/TypeScript components, routes, and UI behaviors for `{repo}` "
         f"(running at `{app_url}`) against the Playwright suite in `{tests_subdir}`.\n\n",
         f"Repository: {repo}\n",
         f"App URL: {app_url}\n\n",
-        "## Required Output Structure\n",
+        "## Uncovered UI Surfaces (from `fe_dev_agent` vs. Playwright Suite)\n",
+        uncovered_ui_text,
+        "\n\n## Recent FE Changes (from `fe_dev_agent`)\n",
+        recent_fe_text,
+        "\n\n## Required Output Structure\n",
         "1. Coverage Matrix (UI Feature / Flow | Existing Playwright Test | Missing Cases | Priority)\n",
         "2. Missing Test Specs (follow suite_placement_plan: update_existing | append | create_new_file)\n",
         "3. Testability Notes & Risks (missing roles/labels/data-testid, flakiness, state cleanup)\n\n",
@@ -153,6 +244,11 @@ def build_fe_qa_prompt(
 
 
 def call_gemini_llm(prompt: str) -> str:
+    """Call Gemini `generateContent` and return the combined text response.
+
+    Args:
+        prompt (str): Prompt text sent to the model.
+    """
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("Set GEMINI_API_KEY in your environment or .env file to run this agent.")
@@ -181,10 +277,21 @@ def call_gemini_llm(prompt: str) -> str:
 
 
 def extract_ts_blocks(markdown: str) -> list[str]:
+    """Extract fenced TypeScript code blocks from Markdown text.
+
+    Args:
+        markdown (str): Markdown output containing fenced code blocks.
+    """
     return re.findall(r"```(?:typescript|ts)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
 
 
 def extract_playwright_tests(blocks: list[str], existing_titles: set[str]) -> list[str]:
+    """Extract deduplicated Playwright `test(...)` blocks from TypeScript snippets.
+
+    Args:
+        blocks (list[str]): TypeScript code block strings.
+        existing_titles (set[str]): Set of already-present test titles (mutated in place).
+    """
     added: list[str] = []
     pattern = re.compile(
         r"test\(\s*(['\"])(.*?)\1\s*,\s*async\s*\(\s*\{\s*page\s*\}\s*\)\s*=>\s*\{",
@@ -226,6 +333,13 @@ def apply_fe_tests_to_file(
     audit_markdown: str,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
+    """Create or append Playwright tests in `target_file` with optional `tsc --noEmit` rollback.
+
+    Args:
+        target_file (Path): Destination `.spec.ts` file.
+        audit_markdown (str): Markdown response containing TypeScript test blocks.
+        dry_run (bool): Preview changes without writing to disk. Defaults to False.
+    """
     file_existed = target_file.exists()
     original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_titles = set(re.findall(r"test\(\s*(['\"])(.*?)\1", original))
@@ -293,9 +407,11 @@ def apply_fe_tests_to_file(
 
 
 def main() -> None:
+    """Run the CLI entrypoint for FE QA auditing and optional test application."""
     parser = argparse.ArgumentParser(description="Frontend QA coverage audit agent.")
     parser.add_argument("--repo", default="tgeving/jobtracker-frontend")
     parser.add_argument("--fe-repo", default="../jobtracker-frontend")
+    parser.add_argument("--fe-branch", default="master")
     parser.add_argument("--qa-repo", default=".")
     parser.add_argument("--tests-subdir", default="tests/jobtracker/e2e")
     parser.add_argument("--app-url", default="http://localhost:5173")
@@ -316,6 +432,7 @@ def main() -> None:
         qa_repo=qa_repo,
         tests_subdir=args.tests_subdir,
         app_url=args.app_url,
+        fe_branch=args.fe_branch,
     )
 
     if args.dry_run:

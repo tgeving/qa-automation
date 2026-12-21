@@ -16,6 +16,11 @@ DEFAULT_API_URL = "http://localhost:8000"
 
 
 def load_env_file(env_path: Path) -> None:
+    """Load environment variables from `.env` without overriding existing ones.
+
+    Args:
+        env_path (Path): Path to the `.env` file.
+    """
     if not env_path.exists():
         return
     for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -34,6 +39,11 @@ def load_env_file(env_path: Path) -> None:
 
 
 def get_openapi_paths(openapi_url: str) -> list[str]:
+    """Fetch sorted OpenAPI path keys from a running FastAPI endpoint.
+
+    Args:
+        openapi_url (str): Full URL to `openapi.json`.
+    """
     if not openapi_url:
         return []
     try:
@@ -52,6 +62,15 @@ def collect_files_snapshot(
     max_total_chars: int = 45000,
     include_exts: tuple[str, ...] = (".py", ".sql", ".md", ".json", ".ts"),
 ) -> str:
+    """Collect a capped snapshot of repository files under `root`.
+
+    Args:
+        root (Path): Directory to scan.
+        max_files (int): Maximum number of files to read. Defaults to 12.
+        max_chars_per_file (int): Maximum characters per file before truncation. Defaults to 12000.
+        max_total_chars (int): Maximum total characters across all files. Defaults to 45000.
+        include_exts (tuple[str, ...]): File extensions to include.
+    """
     if not root.exists():
         return f"(Directory not found: {root})"
 
@@ -105,7 +124,16 @@ def collect_be_master_snapshot(
     max_total_chars: int = 55000,
     include_exts: tuple[str, ...] = (".py", ".sql", ".md", ".json"),
 ) -> tuple[str, list[str]]:
-    """Read backend files from git `branch` (default `master`) and extract FastAPI routes."""
+    """Read backend files from git `branch` and extract FastAPI routes.
+
+    Args:
+        be_repo (Path): Path to the backend repository.
+        branch (str): Git branch or ref to inspect. Defaults to "master".
+        max_files (int): Maximum number of files to read. Defaults to 16.
+        max_chars_per_file (int): Maximum characters per file. Defaults to 14000.
+        max_total_chars (int): Maximum total characters in the snapshot. Defaults to 55000.
+        include_exts (tuple[str, ...]): File extensions to collect.
+    """
     routes: list[str] = []
     if not be_repo.exists():
         return f"(Backend repo not found: {be_repo})", routes
@@ -166,7 +194,11 @@ def collect_be_master_snapshot(
 
 
 def extract_fastapi_routes_from_snapshot(snapshot: str) -> list[str]:
-    """Extract `METHOD /path` entries from FastAPI route decorators."""
+    """Extract sorted `METHOD /path` entries from FastAPI route decorators.
+
+    Args:
+        snapshot (str): Backend source text containing FastAPI route decorators.
+    """
     found: set[str] = set()
     pattern = re.compile(
         r"""@(?:app|router)\.(get|post|put|patch|delete|options|head)\(\s*["']([^"']+)["']""",
@@ -179,14 +211,64 @@ def extract_fastapi_routes_from_snapshot(snapshot: str) -> list[str]:
     return sorted(found)
 
 
+def fetch_be_dev_inventory(be_repo: Path, branch: str = "master") -> dict[str, list[str]]:
+    """Query `be_dev_agent` for backend endpoints and recent changes, with a git fallback.
+
+    Args:
+        be_repo (Path): Path to the backend repository.
+        branch (str): Git branch to inspect. Defaults to "master".
+    """
+    try:
+        import be_dev_agent
+
+        if hasattr(be_dev_agent, "get_endpoint_inventory"):
+            return be_dev_agent.get_endpoint_inventory(be_repo=be_repo, branch=branch)
+    except Exception as exc:
+        print(f"[INFO] be_dev_agent handoff unavailable ({exc}); falling back to git snapshot.")
+
+    _, routes = collect_be_master_snapshot(be_repo, branch=branch)
+    return {"routes": routes, "recent_changes": []}
+
+
+def find_uncovered_endpoints(
+    dev_routes: list[str],
+    existing_qa_snapshot: str,
+    lib_sources: str,
+) -> list[str]:
+    """Identify backend routes reported by `be_dev_agent` that lack references in QA code.
+
+    Args:
+        dev_routes (list[str]): Route strings reported by `be_dev_agent`.
+        existing_qa_snapshot (str): Snapshot text of existing QA test files.
+        lib_sources (str): Snapshot text of existing API library files.
+    """
+    combined = f"{lib_sources}\n{existing_qa_snapshot}".lower()
+    uncovered: list[str] = []
+    for route in dev_routes:
+        path_part = route.split()[-1].strip().lower()
+        base_segment = re.sub(r"/\{[^}]+\}", "", path_part).rstrip("/")
+        if path_part not in combined and (not base_segment or base_segment not in combined):
+            uncovered.append(route)
+    return uncovered
+
+
 def read_optional_file(path: Path) -> str:
+    """Read a file if it exists, otherwise return a placeholder message.
+
+    Args:
+        path (Path): Target file path.
+    """
     if not path.exists():
         return f"(Not found: {path})"
     return path.read_text(encoding="utf-8", errors="ignore")
 
 
 def target_file_stem(target_file: Path) -> str:
-    """Return the normalized resource stem for a test file (e.g., test_jobs.py -> jobs)."""
+    """Return the normalized resource stem for a test file.
+
+    Args:
+        target_file (Path): Target test file path.
+    """
     stem = target_file.stem.lower()
     if stem.startswith("test_"):
         stem = stem[len("test_") :]
@@ -195,7 +277,11 @@ def target_file_stem(target_file: Path) -> str:
 
 
 def derive_test_class_name(target_file: Path) -> str:
-    """Return Test<Filename> from a target test file (e.g., test_jobs.py -> TestJobs)."""
+    """Return `Test<Filename>` from a target test file.
+
+    Args:
+        target_file (Path): Target test file path.
+    """
     stem = target_file_stem(target_file)
     pascal = "".join(part.capitalize() for part in stem.split("_") if part)
     return f"Test{pascal or 'Tests'}"
@@ -207,7 +293,11 @@ def _slugify_snake(text: str) -> str:
 
 
 def infer_method_name_from_body(body_src: str) -> str:
-    """Best-effort inference of the API library method called inside a test body."""
+    """Best-effort inference of the API library method called inside a test body.
+
+    Args:
+        body_src (str): Test method source code.
+    """
     match = re.search(
         r"\b(?:jobs|jobs_client|client|buckets|api_client|items|collections|bins)\.([a-zA-Z_][a-zA-Z0-9_]*)\s*\(",
         body_src,
@@ -218,7 +308,13 @@ def infer_method_name_from_body(body_src: str) -> str:
 
 
 def normalize_test_method_name(raw_name: str, body_src: str, file_stem: str) -> str:
-    """Normalize a test name to `test_<filename>_<Method>_<name_of_test>`."""
+    """Normalize a test name to `test_<filename>_<Method>_<name_of_test>`.
+
+    Args:
+        raw_name (str): Original test function/method name.
+        body_src (str): Test body source used for method inference.
+        file_stem (str): Normalized resource stem from the target filename.
+    """
     suffix = raw_name[5:] if raw_name.startswith("test_") else raw_name
     suffix = _slugify_snake(suffix)
 
@@ -258,7 +354,12 @@ def load_api_lib_sources(
     qa_repo: Path,
     api_lib_rel: Path = DEFAULT_API_LIB_REL,
 ) -> tuple[str, dict[str, set[str]], list[str]]:
-    """Scan all library files in the target API lib directory."""
+    """Scan all library files in the target API lib directory.
+
+    Args:
+        qa_repo (Path): QA repository root.
+        api_lib_rel (Path): Relative path to API library modules.
+    """
     lib_dir = qa_repo / api_lib_rel
     if not lib_dir.exists():
         return f"({api_lib_rel.as_posix()} not found)", {}, []
@@ -309,7 +410,13 @@ def resolve_authoritative_import(
     target_file: Path,
     api_lib_rel: Path = DEFAULT_API_LIB_REL,
 ) -> str:
-    """Resolve the exact library import line from the existing test file or api/lib."""
+    """Resolve the exact library import line from the existing test file or `api/lib`.
+
+    Args:
+        qa_repo (Path): QA repository root.
+        target_file (Path): Target test file.
+        api_lib_rel (Path): Relative path to API library modules.
+    """
     if target_file.exists():
         existing_src = target_file.read_text(encoding="utf-8", errors="ignore")
         match = re.search(
@@ -342,7 +449,7 @@ def _extract_library_class_name(authoritative_import: str, file_stem: str) -> st
 def _resolve_create_delete_methods(
     file_stem: str, known_lib_methods: set[str] | None = None
 ) -> tuple[str, str, str]:
-    """Resolve (fixture_name, create_method_name, delete_method_name) without stuttering."""
+    """Resolve `(fixture_name, create_method_name, delete_method_name)` without stuttering."""
     singular = file_stem[:-1] if file_stem.endswith("s") and len(file_stem) > 1 else file_stem
     methods = known_lib_methods or set()
 
@@ -373,7 +480,7 @@ def _fixture_has_lifecycle(fixture_src: str) -> bool:
 
 
 def _ensure_fixture_docstring(fixture_src: str, fixture_name: str, file_stem: str) -> str:
-    """Ensure a fixture has a short summary + return/yield description docstring."""
+    """Ensure a fixture has a short summary + yield description docstring."""
     singular = file_stem[:-1] if file_stem.endswith("s") and len(file_stem) > 1 else file_stem
     default_doc = (
         f"Create a test {singular} in new_jobs_found, clean it up after test execution, "
@@ -407,7 +514,7 @@ def _build_default_lifecycle_fixture(
     file_stem: str,
     known_lib_methods: set[str] | None = None,
 ) -> str:
-    """Build a `create_<singular>` fixture that creates, yields the full object, and deletes in finally."""
+    """Build a `create_<singular>` fixture that creates, yields, and deletes in `finally`."""
     cls_name = _extract_library_class_name(authoritative_import, file_stem)
     singular = file_stem[:-1] if file_stem.endswith("s") and len(file_stem) > 1 else file_stem
     fixture_name, create_fn, delete_fn = _resolve_create_delete_methods(file_stem, known_lib_methods)
@@ -489,7 +596,7 @@ def _ensure_conftest_fixtures(
     fixtures: dict[str, tuple[list[str], str]],
     dry_run: bool,
 ) -> tuple[bool, str]:
-    """Create conftest_path if missing, or append only fixtures not already defined."""
+    """Create `conftest_path` if missing, or append only fixtures not already defined."""
     existing_fixtures = _extract_defined_fixtures(conftest_path)
     missing_items = [(name, spec) for name, spec in fixtures.items() if name not in existing_fixtures]
 
@@ -556,7 +663,15 @@ def ensure_conftest_hierarchy(
     default_url: str = DEFAULT_API_URL,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
-    """Ensure global tests/conftest.py has session and project api/conftest.py has api_base_url."""
+    """Ensure global `tests/conftest.py` has `session` and project `api/conftest.py` has `api_base_url`.
+
+    Args:
+        qa_repo (Path): QA repository root.
+        target_file (Path): Target API test file.
+        env_var (str): Environment variable name for the base URL.
+        default_url (str): Fallback base URL.
+        dry_run (bool): Preview changes without writing files. Defaults to False.
+    """
     tests_root = qa_repo / "tests"
     global_conftest = tests_root / "conftest.py"
 
@@ -631,6 +746,20 @@ def build_be_qa_prompt(
     api_lib_rel: Path = DEFAULT_API_LIB_REL,
     be_branch: str = "master",
 ) -> str:
+    """Build the BE QA audit prompt using `be_dev_agent` endpoint inventory and diffs.
+
+    Args:
+        repo (str): Backend repository identifier.
+        be_repo (Path): Path to the backend repository.
+        qa_repo (Path): Path to the QA repository root.
+        tests_subdir (str): Subdirectory containing API tests.
+        openapi_url (str): OpenAPI schema URL.
+        architect_doc_rel (str): Relative path to the QA Architect prompt doc.
+        authoritative_import (str): Exact import line required in generated tests.
+        target_file (Path): Target test file path.
+        api_lib_rel (Path): Relative path to API library files.
+        be_branch (str): Backend git branch to inspect. Defaults to "master".
+    """
     openapi_paths = get_openapi_paths(openapi_url)
     master_doc = read_optional_file(qa_repo / "agents" / "prompts" / "qa_master.md")
     architect_doc = read_optional_file(qa_repo / architect_doc_rel)
@@ -644,20 +773,34 @@ def build_be_qa_prompt(
     singular = file_stem[:-1] if file_stem.endswith("s") and len(file_stem) > 1 else file_stem
     class_name = derive_test_class_name(target_file)
 
-    be_snapshot, be_routes = collect_be_master_snapshot(
+    be_snapshot, _ = collect_be_master_snapshot(
         be_repo,
         branch=be_branch,
         max_files=16,
         max_chars_per_file=14000,
         max_total_chars=55000,
     )
+    dev_inventory = fetch_be_dev_inventory(be_repo, branch=be_branch)
+    be_routes = dev_inventory.get("routes", [])
+    recent_changes = dev_inventory.get("recent_changes", [])
     qa_snapshot = collect_files_snapshot(
         qa_repo / tests_subdir,
         max_files=12,
         max_chars_per_file=6000,
         max_total_chars=25000,
     )
+    uncovered_routes = find_uncovered_endpoints(be_routes, qa_snapshot, lib_sources)
     routes_text = "\n".join(f"- `{r}`" for r in be_routes) if be_routes else "(None detected)"
+    uncovered_text = (
+        "\n".join(f"- `{r}`" for r in uncovered_routes)
+        if uncovered_routes
+        else "(All reported routes appear referenced)"
+    )
+    changes_text = (
+        "\n".join(f"- {c}" for c in recent_changes)
+        if recent_changes
+        else "(None reported)"
+    )
 
     parts = [
         "# Role: BE QA Agent\n\n",
@@ -666,6 +809,10 @@ def build_be_qa_prompt(
         f"OpenAPI Paths Available: {openapi_paths}\n\n",
         "## Backend Master Routes Detected\n",
         routes_text,
+        "\n\n## Uncovered Endpoints (from `be_dev_agent` vs. QA Suite)\n",
+        uncovered_text,
+        "\n\n## Recent BE Changes (from `be_dev_agent`)\n",
+        changes_text,
         "\n\n## Required Output Structure\n",
         "1. Coverage Matrix (Endpoint / Behavior | Existing Test | Missing Cases | Priority)\n",
         "2. Missing Test Specs (follow suite_placement_plan: update_existing | append | create_new_file)\n",
@@ -716,6 +863,11 @@ def build_be_qa_prompt(
 
 
 def call_gemini_llm(prompt: str) -> str:
+    """Call Gemini `generateContent` and return the combined text response.
+
+    Args:
+        prompt (str): Prompt text sent to the model.
+    """
     raw_key = os.getenv("GEMINI_API_KEY", "")
     api_key = raw_key.strip().strip('"').strip("'").strip("[]")
     if not api_key:
@@ -744,6 +896,11 @@ def call_gemini_llm(prompt: str) -> str:
 
 
 def extract_python_blocks(markdown: str) -> list[str]:
+    """Extract fenced Python blocks from Markdown text.
+
+    Args:
+        markdown (str): Markdown text containing fenced code blocks.
+    """
     return re.findall(r"```(?:python|py)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
 
 
@@ -752,7 +909,13 @@ def split_library_and_test_blocks(
     api_lib_rel: Path = DEFAULT_API_LIB_REL,
     target_file: Path | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
-    """Split fenced Python blocks into ([(rel_path, code), ...], test_blocks)."""
+    """Split fenced Python blocks into `(library_blocks, test_blocks)`.
+
+    Args:
+        markdown (str): Markdown text containing fenced Python blocks.
+        api_lib_rel (Path): Relative path to API library files.
+        target_file (Path | None): Optional target test file used for default naming.
+    """
     lib_blocks: list[tuple[str, str]] = []
     test_blocks: list[str] = []
     lib_prefix = api_lib_rel.as_posix().rstrip("/") + "/"
@@ -803,7 +966,18 @@ def call_qa_architect_review(
     api_lib_rel: Path = DEFAULT_API_LIB_REL,
     be_branch: str = "master",
 ) -> str:
-    """Second pass: add/update methods on api/lib/* files AND rewrite tests for all master routes."""
+    """Run the second-pass QA Architect review to enforce OOP library and test rules.
+
+    Args:
+        qa_repo (Path): QA repository root.
+        be_repo (Path): Backend repository path.
+        architect_doc_rel (str): Relative path to QA Architect instructions.
+        audit_markdown (str): Initial BE QA audit output.
+        target_file (Path): Target test file.
+        authoritative_import (str): Exact library import required in tests.
+        api_lib_rel (Path): Relative path to API library files.
+        be_branch (str): Backend git branch to inspect. Defaults to "master".
+    """
     blocks = extract_python_blocks(audit_markdown)
     if not blocks:
         return audit_markdown
@@ -817,7 +991,8 @@ def call_qa_architect_review(
     file_stem = target_file_stem(target_file)
     singular = file_stem[:-1] if file_stem.endswith("s") and len(file_stem) > 1 else file_stem
     class_name = derive_test_class_name(target_file)
-    _, be_routes = collect_be_master_snapshot(be_repo, branch=be_branch, max_files=16, max_total_chars=30000)
+    dev_inventory = fetch_be_dev_inventory(be_repo, branch=be_branch)
+    be_routes = dev_inventory.get("routes", [])
     routes_text = "\n".join(f"- `{r}`" for r in be_routes) if be_routes else "(None detected)"
 
     raw_tests = "\n\n".join(f"```python\n{b.strip()}\n```" for b in blocks)
@@ -965,7 +1140,14 @@ def repair_python_source(
     allow_llm: bool = True,
     enabled: bool = True,
 ) -> tuple[str, bool]:
-    """Ensure Python source parses via AST; auto-fix indent/syntax errors if enabled."""
+    """Ensure Python source parses via AST and auto-fix indent/syntax errors if enabled.
+
+    Args:
+        source (str): Candidate Python source code.
+        context_label (str): Label for logging repair actions.
+        allow_llm (bool): Allow LLM fallback repair. Defaults to True.
+        enabled (bool): Enable auto-repair. Defaults to True.
+    """
     current = source.replace("\r\n", "\n").replace("\r", "\n")
     try:
         ast.parse(current)
@@ -1044,7 +1226,7 @@ def _default_summary_for_method(name: str) -> str:
 
 
 def _default_test_description(method_name: str) -> str:
-    """Generate a readable one-line test description from a test_* method name."""
+    """Generate a readable one-line test description from a `test_*` method name."""
     cleaned = method_name[5:] if method_name.startswith("test_") else method_name
     parts = [p for p in cleaned.split("_") if p]
     if parts and parts[0] in ("jobs", "buckets", "api", "collections", "items", "bins"):
@@ -1083,7 +1265,7 @@ def _ensure_test_docstring(dedented: str, method_name: str) -> str:
 
 
 def _infer_expected_status_code(method_src: str, method_name: str) -> str:
-    """Infer the expected requests.codes constant for a test method."""
+    """Infer the expected `requests.codes` constant for a test method."""
     lower = f"{method_name} {method_src}".lower()
     if any(tok in lower for tok in ("invalid", "bad_payload", "missing", "malformed", "400", "bad_request")):
         return "codes.bad_request"
@@ -1095,7 +1277,7 @@ def _infer_expected_status_code(method_src: str, method_name: str) -> str:
 
 
 def _ensure_status_code_assertions(dedented: str, method_name: str) -> str:
-    """Ensure every test method asserts on requests.codes (codes.created / codes.ok / codes.bad_request / codes.not_found)."""
+    """Ensure every test method asserts on `requests.codes`."""
     if re.search(r"\bcodes\.(?:ok|created|bad_request|not_found)\b", dedented):
         return dedented
     try:
@@ -1201,7 +1383,7 @@ def _ensure_payload_builder_in_method(snippet: str) -> str:
 
 
 def _ensure_method_docstring(snippet: str) -> str:
-    """Ensure a method docstring has a non-empty summary and Args: with defaults (no Returns:)."""
+    """Ensure a method docstring has a non-empty summary and `Args:` with defaults."""
     dedented = textwrap.dedent(snippet)
     try:
         tree = ast.parse(dedented)
@@ -1317,7 +1499,7 @@ def _ensure_all_methods_have_short_description(source: str) -> str:
 
 
 def _normalize_library_snippet(snippet: str) -> str:
-    """Fix common LLM mistakes inside library methods: BASE_URL, raw requests.*, GET payloads."""
+    """Fix common LLM mistakes inside library methods: `BASE_URL`, raw `requests.*`, GET payloads."""
     fixed = re.sub(r"\{BASE_URL\}", "{self.base_url}", snippet)
     fixed = re.sub(r"\bBASE_URL\b", "self.base_url", fixed)
     fixed = re.sub(
@@ -1357,7 +1539,7 @@ def _normalize_library_snippet(snippet: str) -> str:
 
 
 def _sanitize_library_source(source: str) -> str:
-    """Final safety sweep so library files never contain stray BASE_URL or duplicate status_code."""
+    """Final safety sweep so library files never contain stray `BASE_URL` or duplicate `status_code`."""
     cleaned = re.sub(r"\{BASE_URL\}", "{self.base_url}", source)
     cleaned = re.sub(r"\bBASE_URL\b", "self.base_url", cleaned)
     try:
@@ -1559,7 +1741,16 @@ def apply_library_methods(
     env_var: str = DEFAULT_ENV_VAR,
     default_url: str = DEFAULT_API_URL,
 ) -> tuple[bool, str, set[str]]:
-    """If the library file exists, update/add missing methods; if not, create it."""
+    """Create or update API library files with normalized methods.
+
+    Args:
+        qa_repo (Path): QA repository root.
+        lib_blocks (list[tuple[str, str]]): `(relative_path, code)` library blocks.
+        dry_run (bool): Preview changes without writing files. Defaults to False.
+        auto_repair (bool): Attempt syntax/indent repair on invalid blocks. Defaults to True.
+        env_var (str): Environment variable name for the base URL.
+        default_url (str): Fallback base URL.
+    """
     if not lib_blocks:
         return True, "", set()
 
@@ -1686,7 +1877,11 @@ def apply_library_methods(
 
 
 def strip_unused_test_variables(method_src: str) -> str:
-    """Remove unused pure/non-call local variable assignments inside a test method."""
+    """Remove unused pure/non-call local variable assignments inside a test method.
+
+    Args:
+        method_src (str): Dedented test method source code.
+    """
     try:
         tree = ast.parse(method_src)
     except SyntaxError:
@@ -1765,7 +1960,11 @@ def _strip_inline_imports(source: str) -> str:
 
 
 def sanitize_undefined_generators(source: str) -> str:
-    """Replace unimported gen_company() / gen_job_title() calls with deterministic literals."""
+    """Replace unimported `gen_company()` / `gen_job_title()` calls with literals.
+
+    Args:
+        source (str): Python source code to sanitize.
+    """
     replacements = {
         r"\bgen_company\(\)": '"QA Test Corp"',
         r"\bgen_job_title\(\)": '"QA Automation Engineer"',
@@ -1777,6 +1976,13 @@ def sanitize_undefined_generators(source: str) -> str:
 
 
 def normalize_generated_method(dedented: str, raw_name: str, file_stem: str) -> str:
+    """Normalize a generated test method's signature, docstring, and assertions.
+
+    Args:
+        dedented (str): Dedented test method source code.
+        raw_name (str): Original test method name.
+        file_stem (str): Normalized resource stem from the target filename.
+    """
     dedented = sanitize_undefined_generators(dedented)
     dedented = _strip_inline_imports(dedented)
     dedented = re.sub(
@@ -1820,6 +2026,12 @@ def normalize_generated_method(dedented: str, raw_name: str, file_stem: str) -> 
 
 
 def audit_method_conventions(method_src: str, known_lib_methods: set[str]) -> list[str]:
+    """Check a test method for convention violations and return issue labels.
+
+    Args:
+        method_src (str): Dedented test method source code.
+        known_lib_methods (set[str]): Verified library method names.
+    """
     issues: list[str] = []
     if "requests.Session()" in method_src:
         issues.append("raw requests.Session() usage")
@@ -1898,6 +2110,18 @@ def extract_fixtures_and_methods_from_blocks(
     strict_conventions: bool = False,
     allow_duplicate_names: bool = False,
 ) -> tuple[list[str], list[str], int, int]:
+    """Extract normalized fixtures and `test_*` methods from generated Python blocks.
+
+    Args:
+        blocks (list[str]): Python code blocks.
+        existing_names (set[str]): Existing symbol names (mutated in place).
+        existing_fingerprints (set[str]): Existing AST fingerprints (mutated in place).
+        known_lib_methods (set[str]): Verified library method names.
+        file_stem (str): Normalized resource stem.
+        authoritative_import (str): Library import line for fallback fixtures.
+        strict_conventions (bool): Skip methods flagged by convention checks. Defaults to False.
+        allow_duplicate_names (bool): Suffix duplicate names instead of skipping. Defaults to False.
+    """
     candidate_fixtures: list[tuple[str, str]] = []
     added_methods: list[str] = []
     total_found = 0
@@ -2020,6 +2244,12 @@ def extract_fixtures_and_methods_from_blocks(
 
 
 def insert_fixtures_at_top(source: str, fixtures: list[str]) -> str:
+    """Insert module-level fixtures before the test class definition.
+
+    Args:
+        source (str): Existing Python file source.
+        fixtures (list[str]): Fixture code blocks to insert.
+    """
     if not fixtures:
         return source
     fixture_block = "\n\n" + "\n\n".join(fixtures) + "\n\n"
@@ -2031,7 +2261,11 @@ def insert_fixtures_at_top(source: str, fixtures: list[str]) -> str:
 
 
 def optimize_file_imports(source: str) -> str:
-    """Remove unused imports (accounting for annotations) and group stdlib / third-party / local."""
+    """Remove unused imports and group stdlib, third-party, and local imports.
+
+    Args:
+        source (str): Python file source code.
+    """
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -2131,6 +2365,20 @@ def apply_be_tests_to_file(
     allow_duplicate_names: bool = False,
     auto_repair: bool = True,
 ) -> tuple[bool, str]:
+    """Create or update a backend API test file with normalized fixtures and tests.
+
+    Args:
+        qa_repo (Path): QA repository root.
+        target_file (Path): Destination test file path.
+        test_blocks (list[str]): Generated Python test blocks.
+        known_lib_methods (set[str]): Verified library method names.
+        api_lib_rel (Path): Relative path to API library files.
+        default_url (str): Fallback API base URL.
+        dry_run (bool): Preview changes without writing files. Defaults to False.
+        strict_conventions (bool): Skip methods flagged by convention checks. Defaults to False.
+        allow_duplicate_names (bool): Suffix duplicate test names. Defaults to False.
+        auto_repair (bool): Enable AST/syntax auto-repair. Defaults to True.
+    """
     file_existed = target_file.exists()
     original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_names = set(re.findall(r"def ([A-Za-z0-9_]+)\s*\(", original))
@@ -2276,6 +2524,7 @@ def apply_be_tests_to_file(
 
 
 def main() -> None:
+    """Run the CLI entrypoint for BE QA auditing, Architect review, and test application."""
     parser = argparse.ArgumentParser(description="Backend QA coverage audit agent.")
     parser.add_argument("--repo", default="tgeving/jobtracker-backend")
     parser.add_argument("--be-repo", default="../jobtracker-backend")

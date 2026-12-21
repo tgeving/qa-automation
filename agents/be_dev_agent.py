@@ -10,7 +10,11 @@ import urllib.request
 
 
 def load_env_file(env_path: Path) -> None:
-    """Load key=value pairs from .env without overriding existing env vars."""
+    """Load key=value pairs from .env without overriding existing env vars.
+
+    Args:
+        env_path (Path): Path to the `.env` file to read.
+    """
     if not env_path.exists():
         return
     for raw_line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -35,7 +39,15 @@ def collect_files_snapshot(
     max_total_chars: int = 45000,
     include_exts: tuple[str, ...] = (".py", ".ts", ".tsx", ".sql", ".md", ".json"),
 ) -> str:
-    """Collect a capped snapshot of files under root."""
+    """Collect a capped snapshot of files under root.
+
+    Args:
+        root (Path): Directory to scan.
+        max_files (int): Maximum number of files to include. Defaults to 16.
+        max_chars_per_file (int): Maximum characters per file before truncation. Defaults to 10000.
+        max_total_chars (int): Maximum total characters across the snapshot. Defaults to 45000.
+        include_exts (tuple[str, ...]): File extensions to collect.
+    """
     if not root.exists():
         return f"(Directory not found: {root})"
 
@@ -83,9 +95,73 @@ def collect_files_snapshot(
 
 
 def read_optional_file(path: Path) -> str:
+    """Read a file if it exists, otherwise return a placeholder message.
+
+    Args:
+        path (Path): Target file path.
+    """
     if not path.exists():
         return f"(Not found: {path})"
     return path.read_text(encoding="utf-8", errors="ignore")
+
+
+def extract_fastapi_routes(snapshot: str) -> list[str]:
+    """Extract sorted `METHOD /path` strings from FastAPI route decorators.
+
+    Args:
+        snapshot (str): Backend source text containing FastAPI route decorators.
+    """
+    found: set[str] = set()
+    pattern = re.compile(
+        r"""@(?:app|router)\.(get|post|put|patch|delete|options|head)\(\s*["']([^"']+)["']""",
+        flags=re.IGNORECASE,
+    )
+    for match in pattern.finditer(snapshot):
+        verb = match.group(1).upper()
+        path = match.group(2).strip()
+        found.add(f"{verb} {path}")
+    return sorted(found)
+
+
+def get_recent_git_changes(repo_path: Path, branch: str = "master", limit: int = 10) -> list[str]:
+    """Return recent commit subjects from a git repository branch.
+
+    Args:
+        repo_path (Path): Path to the git repository.
+        branch (str): Git branch or ref to read history from. Defaults to "master".
+        limit (int): Maximum number of commit lines to return. Defaults to 10.
+    """
+    if not repo_path.exists():
+        return []
+    res = subprocess.run(
+        ["git", "-C", str(repo_path), "log", branch, f"-n{limit}", "--oneline"],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def get_endpoint_inventory(
+    be_repo: Path,
+    branch: str = "master",
+    include_exts: tuple[str, ...] = (".py",),
+) -> dict[str, list[str]]:
+    """Return FastAPI routes and recent backend changes for QA coverage diffing.
+
+    Args:
+        be_repo (Path): Path to the backend repository.
+        branch (str): Git branch to inspect. Defaults to "master".
+        include_exts (tuple[str, ...]): File extensions to scan for route decorators.
+    """
+    snapshot = collect_files_snapshot(be_repo, include_exts=include_exts)
+    routes = extract_fastapi_routes(snapshot)
+    recent_changes = get_recent_git_changes(be_repo, branch=branch)
+    return {
+        "routes": routes,
+        "recent_changes": recent_changes,
+    }
 
 
 def build_dev_qa_prompt(
@@ -94,6 +170,14 @@ def build_dev_qa_prompt(
     tests_subdir: str,
     target_file: str,
 ) -> str:
+    """Build the prompt for auditing QA harness code and fixtures.
+
+    Args:
+        repo (str): Repository identifier.
+        qa_repo (Path): Path to the QA repository root.
+        tests_subdir (str): Subdirectory containing tests to audit.
+        target_file (str): Primary target test file path.
+    """
     master_doc = read_optional_file(qa_repo / "agents" / "prompts" / "qa_master.md")
     conventions_doc = read_optional_file(qa_repo / "agents" / "CONVENTIONS.md")
     inventory_doc = read_optional_file(qa_repo / "artifacts" / "jobtracker" / "suite_inventory.json")
@@ -136,6 +220,11 @@ def build_dev_qa_prompt(
 
 
 def call_gemini_llm(prompt: str) -> str:
+    """Call Gemini `generateContent` and return the combined text response.
+
+    Args:
+        prompt (str): Prompt text sent to the model.
+    """
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("Set GEMINI_API_KEY in your environment or .env file to run this agent.")
@@ -164,10 +253,21 @@ def call_gemini_llm(prompt: str) -> str:
 
 
 def extract_python_blocks(markdown: str) -> list[str]:
+    """Extract fenced Python code blocks from Markdown text.
+
+    Args:
+        markdown (str): Markdown output containing fenced code blocks.
+    """
     return re.findall(r"```(?:python|py)\s*\n(.*?)```", markdown, flags=re.DOTALL | re.IGNORECASE)
 
 
 def extract_test_functions(blocks: list[str], existing_names: set[str]) -> list[str]:
+    """Extract deduplicated top-level `test_*` functions from Python blocks.
+
+    Args:
+        blocks (list[str]): Python code block strings.
+        existing_names (set[str]): Set of already-present function names (mutated in place).
+    """
     added: list[str] = []
     for code in blocks:
         try:
@@ -192,22 +292,36 @@ def apply_dev_tests_to_file(
     audit_markdown: str,
     dry_run: bool = False,
 ) -> tuple[bool, str]:
-    if not target_file.exists():
-        return False, f"Target test file not found: {target_file}"
+    """Create or append extracted `test_*` functions to `target_file` with `py_compile` rollback.
 
-    original = target_file.read_text(encoding="utf-8")
+    Args:
+        target_file (Path): Destination Python test file.
+        audit_markdown (str): Markdown response containing Python test blocks.
+        dry_run (bool): Preview changes without writing to disk. Defaults to False.
+    """
+    file_existed = target_file.exists()
+    original = target_file.read_text(encoding="utf-8") if file_existed else ""
     existing_names = set(re.findall(r"def (test_[A-Za-z0-9_]+)\s*\(", original))
 
     blocks = extract_python_blocks(audit_markdown)
     new_tests = extract_test_functions(blocks, existing_names)
     if not new_tests:
-        return False, "No new Python test_* functions found in audit output."
+        if file_existed:
+            return True, f"No new Python test_* functions to append to {target_file} (all already present)."
+        return False, "No Python test_* functions found in audit output to create target file."
 
-    updated = original.rstrip() + "\n\n\n" + "\n\n\n".join(new_tests) + "\n"
+    if not file_existed:
+        updated = "import pytest\n\n\n" + "\n\n\n".join(new_tests) + "\n"
+        action = "Created"
+    else:
+        updated = original.rstrip() + "\n\n\n" + "\n\n\n".join(new_tests) + "\n"
+        action = "Appended"
 
     if dry_run:
-        return True, f"[DRY-RUN] Would append {len(new_tests)} test(s) to {target_file}"
+        verb = "create" if not file_existed else "append"
+        return True, f"[DRY-RUN] Would {verb} {len(new_tests)} test(s) in {target_file}"
 
+    target_file.parent.mkdir(parents=True, exist_ok=True)
     target_file.write_text(updated, encoding="utf-8")
 
     compile_res = subprocess.run(
@@ -216,13 +330,17 @@ def apply_dev_tests_to_file(
         text=True,
     )
     if compile_res.returncode != 0:
-        target_file.write_text(original, encoding="utf-8")
+        if file_existed:
+            target_file.write_text(original, encoding="utf-8")
+        else:
+            target_file.unlink(missing_ok=True)
         return False, f"py_compile failed; rolled back {target_file}:\n{compile_res.stderr}"
 
-    return True, f"Appended {len(new_tests)} test(s) to {target_file}"
+    return True, f"{action} {len(new_tests)} test(s) in {target_file}"
 
 
 def main() -> None:
+    """Run the CLI entrypoint for Dev QA auditing and optional test application."""
     parser = argparse.ArgumentParser(description="Dev QA audit and test-application agent.")
     parser.add_argument("--repo", default="tgeving/jobtracker-qa-automation")
     parser.add_argument("--qa-repo", default=".")
@@ -230,8 +348,8 @@ def main() -> None:
     parser.add_argument("--target-file", default="tests/jobtracker/api/test_jobs.py")
     parser.add_argument("--out", default="")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--apply", action="store_true", help="Append generated tests into target file.")
-    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test insertion without modifying files.")
+    parser.add_argument("--apply", action="store_true", help="Create or append generated tests into target file.")
+    parser.add_argument("--apply-dry-run", action="store_true", help="Preview test changes without modifying files.")
     args = parser.parse_args()
 
     qa_repo = Path(args.qa_repo).resolve()

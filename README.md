@@ -13,14 +13,15 @@ To keep application changes clearly separated from automated test authoring, the
 
 ## Complete Multi-Agent Architecture & Data Flow
 
+```mermaid
 flowchart TD
     START([START]) --> PRD[0. Upstream: PRD / Spec + KBAs -> prd_agent.py -> prd_gap_report.md]
     PRD --> ENTRY{PR / Diff or Codebase Audit?}
 
     ENTRY -->|PR / Diff| CI[1. CI Regression Check on qa-automation@main]
     CI --> MDEV[master_dev_agent.py + project_context.py]
-    MDEV --> BEDEV[be_dev_agent.py: API/DB diffs]
-    MDEV --> FEDEV[fe_dev_agent.py: UI diffs]
+    MDEV --> BEDEV[be_dev_agent.py: API/DB diffs & inventory]
+    MDEV --> FEDEV[fe_dev_agent.py: UI diffs & inventory]
     BEDEV --> HAND[dev_handoff.json + dev_handoff_summary.md]
     FEDEV --> HAND
     HAND --> QAA[2. qa_architect.py -> CONVENTIONS.md + suite_inventory.json + placement_plan.json]
@@ -33,7 +34,8 @@ flowchart TD
     BEQA --> LLM_CTX[Gemini LLM: Consult qa_architect.py conventions & suite inventory]
     FEQA --> LLM_CTX
     LLM_CTX --> LLM_GEN[Gemini LLM: Coverage Matrix .md + Missing Test Specs]
-    LLM_GEN --> BACK[Implement Missing Tests: api/*.py & e2e/*.spec.ts]
+    LLM_GEN --> ARCH[Optional 2nd-Pass QA Architect Review & AST Normalization]
+    ARCH --> BACK[Apply Tests & Libs: api/*.py, api/lib/*.py, conftest.py & e2e/*.spec.ts]
     BACK --> QAPR
 
     QAPR --> MERGE[Human Review & Merge to main]
@@ -46,8 +48,8 @@ flowchart TD
     NOT --> TRK[issue_tracker.py -> qa_master_report.json]
     RES -->|Pass| TRK
     TRK --> STOP([END])
-```
-
+````
+    
 ## Requirements & Prerequisites
 
 * **Python:** `3.10+` (`3.11+` recommended) with `pip`
@@ -89,6 +91,9 @@ Set the following environment variables locally (in your shell or CI secrets) de
 
 | Variable | Required? | Default | Purpose |
 | :--- | :--- | :--- | :--- |
+| `GEMINI_API_KEY` | Required for LLM audit/apply runs | None | Authenticates Gemini generateContent calls in be_dev_agent.py, fe_dev_agent.py, fe_qa_agent.py, and be_qa_agent.py (including optional LLM syntax fallback repair). |
+| `GEMINI_MODEL` | Optional |	gemini-2.5-flash | Gemini model ID used for codebase audits, QA Architect review passes, and test generation. |
+| `JOBTRACKER_API_URL` |Optional (for JobTracker API clients)	| http://localhost:8000	Base URL used by generated/scaffolded API library clients (e.g., tests/jobtracker/api/lib/*.py) and ensure_conftest_hierarchy. |
 | `GITHUB_TOKEN` | Required for `--open-pr`, failure Defect Issues, & PR alerts | None | Authenticates GitHub REST API calls to fetch App PR diffs, open **AI-Generated QA PRs**, open **Release-Blocked Defect Issues**, and comment on failing **App PRs**. |
 | `ALERT_WEBHOOK_URL` | Optional (for Slack/Discord/Teams alerts) | None | Incoming webhook URL notified immediately whenever API or E2E suites fail. |
 | `QA_AUTOMATION_REPO` | Optional | `tgeving/qa-automation` | Target repository where `qa_agent.py` opens AI-Generated QA PRs. |
@@ -101,9 +106,11 @@ Set the following environment variables locally (in your shell or CI secrets) de
 
 **Example (Windows PowerShell):**
 ```powershell
+$env:GEMINI_API_KEY = "AIza_your_key_here"
 $env:GITHUB_TOKEN = "ghp_your_token_here"
 $env:ALERT_WEBHOOK_URL = "[https://hooks.slack.com/services/](https://hooks.slack.com/services/)..."
 $env:API_BASE_URL = "http://localhost:8000"
+$env:JOBTRACKER_API_URL = "http://localhost:8000"
 $env:UI_BASE_URL = "http://localhost:5173"
 ```
 
@@ -112,7 +119,7 @@ Each supported application has a canonical project key, repository mapping, doma
 
 | Project Key | App Repositories | Domain Context | Test & Helper Directories |
 | :--- | :--- | :--- | :--- |
-| **`jobtracker`** | `tgeving/jobtracker-backend`<br/>`tgeving/jobtracker-frontend` | `agents/projects/jobtracker.md` | `tests/jobtracker/api/`<br/>`tests/jobtracker/e2e/`<br/>`tests/jobtracker/lib/` |
+| **`jobtracker`** | `tgeving/jobtracker-backend`<br/>`tgeving/jobtracker-frontend` | `agents/projects/jobtracker.md` | `tests/jobtracker/api/`<br/>`tests/jobtracker/api/lib/`<br/>`tests/jobtracker/e2e/`<br/>`tests/jobtracker/lib/` |
 | **`holiday_inventory`** | `tgeving/holiday_inventory` | `agents/projects/holiday_inventory.md` | `tests/holiday_inventory/api/`<br/>`tests/holiday_inventory/e2e/`<br/>`tests/holiday_inventory/lib/` |
 
 **To onboard a new project:**
@@ -127,7 +134,10 @@ Each supported application has a canonical project key, repository mapping, doma
 | **Project Context** | `agents/project_context.py` | Resolves canonical project keys (`jobtracker`, `holiday_inventory`) from `--project` or `--repo` and loads project domain context (`m:m` repo-to-project knowledge). |
 | **PRD Agent** | `agents/prd_agent.py` | Audits upstream PRDs against `agents/templates/prd_template.md` and `agents/knowledge_base/*.md` (checking ACs, MVP, DB migrations, legacy compatibility, permissions, and feature flags) and outputs `artifacts/prd_gap_report.md`. |
 | **Master Dev Agent** | `agents/master_dev_agent.py` | Inspects App PRs or local commits, dispatches diffs to BE/FE Dev Agents, and emits `artifacts/<project>/dev_handoff.json`. |
-| **BE & FE Dev Agents** | `agents/be_dev_agent.py`<br/>`agents/fe_dev_agent.py` | Analyze FastAPI `/openapi.json` + backend diffs and React/TypeScript diffs to emit JSON Acceptance Criteria. |
+| **BE Dev Agent** | `agents/be_dev_agent.py` |	Collects repo snapshots, extracts FastAPI routes, reads git history (get_endpoint_inventory), runs Gemini QA harness audits, and supports --apply / --apply-dry-run with py_compile rollback.
+| **FE Dev Agent** | `agents/fe_dev_agent.py` |	Collects FE snapshots, git history, components, and data-testids (get_ui_inventory), runs Gemini UI audits, and supports --apply / --apply-dry-run for Playwright specs with optional tsc --noEmit rollback.
+| **FE QA Agent** |	`agents/fe_qa_agent.py` |	Consumes fe_dev_agent.get_ui_inventory to flag uncovered components/test IDs and recent FE changes, generates Playwright E2E specs (with modal scoping, try/finally cleanup, and scraper route mocking), and applies them with tsc --noEmit rollback.
+| **BE QA Agent** |	`agents/be_qa_agent.py` |	Consumes be_dev_agent.get_endpoint_inventory (with git fallback), runs an optional 2nd-pass QA Architect review, ensures conftest.py hierarchy, scaffolds/updates OOP API libraries (api/lib/*.py), normalizes/deduplicates Pytest suites with AST/syntax auto-repair, and rolls back on py_compile failure.
 | **QA Architect Agent** | `agents/qa_architect.py` | **Suite Knowledge Holder:** AST-indexes `tests/<project>/api/`, `e2e/`, and `lib/`, enforces `agents/CONVENTIONS.md`, and emits `suite_placement_plan.json` (`update_existing_test`, `append_to_existing_file`, or `create_new_file`). |
 | **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Selects `TARGETED_PR_SMOKE` vs. `FULL_REGRESSION`, dispatches ACs to BE/FE/Manual subagents, updates `artifacts/<project>/TEST_PLAN.md` (from `test_plan_template.md`), and opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
 | **Failure Notifier** | `agents/notifier.py` | On API or E2E failure, opens a `release-blocked` Defect Issue in the App Repo, comments on the triggering App PR, sends a Slack/Discord webhook alert, and logs to `artifacts/<project>/alerts.json`. |
@@ -141,14 +151,33 @@ Each supported application has a canonical project key, repository mapping, doma
 python agents/prd_agent.py --prd agents/templates/prd_template.md
 ```
 
-### 2. Run the QA Architect Standalone (Inspect Suite Inventory & Placement Plan)
+### 2. Run Codebase Audits & Apply Generated Tests (`be_dev_agent`, `fe_dev_agent`, `fe_qa_agent`, `be_qa_agent`)
+```bash
+# Preview prompts without calling Gemini
+python agents/be_dev_agent.py --dry-run
+python agents/fe_dev_agent.py --fe-repo ../jobtracker-frontend --dry-run
+python agents/fe_qa_agent.py --fe-repo ../jobtracker-frontend --dry-run
+python agents/be_qa_agent.py --be-repo ../jobtracker-backend --dry-run
+
+# FE QA audit + preview/apply Playwright tests into jobs.spec.ts
+python agents/fe_qa_agent.py --fe-repo ../jobtracker-frontend --out artifacts/jobtracker/fe_qa_audit.md --apply-dry-run
+python agents/fe_qa_agent.py --fe-repo ../jobtracker-frontend --out artifacts/jobtracker/fe_qa_audit.md --apply
+
+# BE QA audit + QA Architect review + library/conftest/test apply
+python agents/be_qa_agent.py --be-repo ../jobtracker-backend --be-branch master --out artifacts/jobtracker/be_qa_audit.md --apply-dry-run
+python agents/be_qa_agent.py --be-repo ../jobtracker-backend --be-branch master --out artifacts/jobtracker/be_qa_audit.md --apply
+
+# Reuse an existing BE QA markdown audit without re-calling Gemini
+python agents/be_qa_agent.py --skip-llm --out artifacts/jobtracker/be_qa_audit.md --no-architect-review --apply-dry-run
+```
+
+### 3. Run the QA Architect Standalone (Inspect Suite Inventory & Placement Plan)
 ```bash
 python agents/qa_architect.py --project jobtracker
 python agents/qa_architect.py --project holiday_inventory
 ```
-*Outputs:* `artifacts/<project>/suite_inventory.json` and `artifacts/<project>/suite_placement_plan.json`.
 
-### 3. Run the Full End-to-End Pipeline (`QA Master`)
+### 4. Run the Full End-to-End Pipeline (QA Master)
 ```bash
 # Local sibling repo diff mode + run regression suites + update TEST_PLAN.md
 python agents/qa_master.py --project jobtracker --run-tests
@@ -160,7 +189,7 @@ python agents/qa_master.py --repo tgeving/jobtracker-backend --app-pr 12 --jira-
 python agents/qa_master.py --repo tgeving/holiday_inventory --project holiday_inventory --app-pr 4 --run-tests --open-pr
 ```
 
-### 4. Run Project-Scoped Test Suites Directly
+### 5. Run Project-Scoped Test Suites Directly
 ```bash
 # JobTracker suites
 pytest tests/jobtracker/api -v
@@ -184,8 +213,10 @@ qa-automation/
 │   ├── project_context.py                  # Project resolver & markdown context loader
 │   ├── prd_agent.py                        # Upstream PRD & KBA requirements auditor
 │   ├── master_dev_agent.py                 # App PR tracker & Ready-for-Testing formatter
-│   ├── be_dev_agent.py                     # FastAPI/PostgreSQL domain diff analyzer
-│   ├── fe_dev_agent.py                     # React/Vite/TypeScript domain diff analyzer
+│   ├── be_dev_agent.py                     # Repo snapshots, route inventory, audit & Pytest test applier
+│   ├── fe_dev_agent.py                     # UI inventory, audit & Playwright spec applier
+│   ├── fe_qa_agent.py                      # FE inventory-diffed QA auditor & Playwright test applier
+│   ├── be_qa_agent.py                      # BE inventory-diffed QA auditor, Architect reviewer & AST applier
 │   ├── qa_architect.py                     # Suite AST indexer, conventions holder & placement router
 │   ├── qa_agent.py                         # Placement executor, TEST_PLAN.md updater & AI-Generated QA PR creator
 │   ├── qa_master.py                        # Top-level orchestrator, convention gate, self-heal rerun & notifier
@@ -210,6 +241,7 @@ qa-automation/
 ├── tests/
 │   ├── jobtracker/
 │   │   ├── api/                            # Pytest suites for jobtracker-backend
+│   │   │   └── lib/                        # OOP API clients for jobtracker-backend
 │   │   ├── e2e/                            # Playwright specs for jobtracker-frontend
 │   │   └── lib/                            # Shared fixtures & helpers for jobtracker
 │   └── holiday_inventory/
