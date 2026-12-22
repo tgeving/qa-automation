@@ -55,11 +55,12 @@ flowchart TD
 * **Python:** `3.10+` (`3.11+` recommended) with `pip`
 * **Node.js & npm:** `Node.js v18+ LTS` and `npm` (required for Playwright E2E test execution)
 * **Git:** Required on `PATH` for diff inspection, branch creation (`ai-qa/<project>/app-pr-<N>`), commits, and pushes
+* **Optional PR/MR CLI:** [GitHub CLI](https://cli.github.com/) (`gh auth login`) or `glab` for automated PR/MR creation
 * **Python Packages (`requirements.txt`):** `pytest`, `requests`, `jsonschema`
 * **Node Packages (`package.json`):** `@playwright/test` and Chromium browser binaries
 * **Optional Local Sibling Repositories (for local diff inspection):**
   * `../jobtracker-backend`
-  * `../jobtracker-frontend`
+  * `../jobtracker-frontend` (`../jobtracker_fe`)
   * `../holiday_inventory`
 
 ## Installation
@@ -93,8 +94,10 @@ Set the following environment variables locally (in your shell or CI secrets) de
 | :--- | :--- | :--- | :--- |
 | `GEMINI_API_KEY` | Required for LLM audit/apply runs | None | Authenticates Gemini generateContent calls in be_dev_agent.py, fe_dev_agent.py, fe_qa_agent.py, and be_qa_agent.py (including optional LLM syntax fallback repair). |
 | `GEMINI_MODEL` | Optional |	gemini-2.5-flash | Gemini model ID used for codebase audits, QA Architect review passes, and test generation. |
-| `JOBTRACKER_API_URL` |Optional (for JobTracker API clients)	| http://localhost:8000	Base URL used by generated/scaffolded API library clients (e.g., tests/jobtracker/api/lib/*.py) and ensure_conftest_hierarchy. |
+| `JOBTRACKER_API_URL` |Optional (for JobTracker API clients)	| `http://localhost:8000`	Base URL used by generated/scaffolded API library clients (e.g., `tests/jobtracker/api/lib/*.py`) and `ensure_conftest_hierarchy`. |
 | `GITHUB_TOKEN` | Required for `--open-pr`, failure Defect Issues, & PR alerts | None | Authenticates GitHub REST API calls to fetch App PR diffs, open **AI-Generated QA PRs**, open **Release-Blocked Defect Issues**, and comment on failing **App PRs**. |
+| `GITLAB_TOKEN` | Optional (GitLab MR fallback) | None | Authenticates GitLab REST API merge request creation when `glab` CLI is unavailable (`CI_JOB_TOKEN` also supported). |
+| `PYTHONUNBUFFERED` | Recommended for CLI runs | None | Set to `1` (or use `python -u`) so live agent status and Playwright lines stream immediately in PowerShell. |
 | `ALERT_WEBHOOK_URL` | Optional (for Slack/Discord/Teams alerts) | None | Incoming webhook URL notified immediately whenever API or E2E suites fail. |
 | `QA_AUTOMATION_REPO` | Optional | `tgeving/qa-automation` | Target repository where `qa_agent.py` opens AI-Generated QA PRs. |
 | `API_BASE_URL` | Optional (for API tests) | `http://localhost:8000` | Base URL used by Pytest API suites and BE Dev Agent OpenAPI schema inspection. |
@@ -106,9 +109,10 @@ Set the following environment variables locally (in your shell or CI secrets) de
 
 **Example (Windows PowerShell):**
 ```powershell
+$env:PYTHONUNBUFFERED = "1"
 $env:GEMINI_API_KEY = "AIza_your_key_here"
 $env:GITHUB_TOKEN = "ghp_your_token_here"
-$env:ALERT_WEBHOOK_URL = "[https://hooks.slack.com/services/](https://hooks.slack.com/services/)..."
+$env:ALERT_WEBHOOK_URL = "[https://hooks.slack.com/services/]", "[https://hooks.slack.com/services/]..."
 $env:API_BASE_URL = "http://localhost:8000"
 $env:JOBTRACKER_API_URL = "http://localhost:8000"
 $env:UI_BASE_URL = "http://localhost:5173"
@@ -134,9 +138,9 @@ Each supported application has a canonical project key, repository mapping, doma
 | **Project Context** | `agents/project_context.py` | Resolves canonical project keys (`jobtracker`, `holiday_inventory`) from `--project` or `--repo` and loads project domain context (`m:m` repo-to-project knowledge). |
 | **PRD Agent** | `agents/prd_agent.py` | Audits upstream PRDs against `agents/templates/prd_template.md` and `agents/knowledge_base/*.md` (checking ACs, MVP, DB migrations, legacy compatibility, permissions, and feature flags) and outputs `artifacts/prd_gap_report.md`. |
 | **Master Dev Agent** | `agents/master_dev_agent.py` | Inspects App PRs or local commits, dispatches diffs to BE/FE Dev Agents, and emits `artifacts/<project>/dev_handoff.json`. |
-| **BE Dev Agent** | `agents/be_dev_agent.py` |	Collects repo snapshots, extracts FastAPI routes, reads git history (get_endpoint_inventory), runs Gemini QA harness audits, and supports --apply / --apply-dry-run with py_compile rollback.
-| **FE Dev Agent** | `agents/fe_dev_agent.py` |	Collects FE snapshots, git history, components, and data-testids (get_ui_inventory), runs Gemini UI audits, and supports --apply / --apply-dry-run for Playwright specs with optional tsc --noEmit rollback.
-| **FE QA Agent** |	`agents/fe_qa_agent.py` |	Consumes fe_dev_agent.get_ui_inventory to flag uncovered components/test IDs and recent FE changes, generates Playwright E2E specs (with modal scoping, try/finally cleanup, and scraper route mocking), and applies them with tsc --noEmit rollback.
+| **BE Dev Agent** | `agents/be_dev_agent.py` |	Collects repo snapshots, extracts FastAPI routes, reads git history (get_endpoint_inventory), runs Gemini QA harness audits, and supports `--apply` / `--apply-dry-run` with `py_compile` rollback.
+| **FE Dev Agent** | `agents/fe_dev_agent.py` |	Collects FE snapshots, git history, components, and data-testids (get_ui_inventory), runs Gemini UI audits, and supports `--apply` / `--apply-dry-run` for Playwright specs with optional tsc `--noEmit` rollback.
+| **FE QA Agent** | `agents/fe_qa_agent.py` | Consumes `fe_dev_agent.get_ui_inventory` and FE snapshots, streams timestamped live logs, runs a bounded 3-attempt self-healing loop (`--max-attempts 3`, `--force-heal`) with Playwright `error-context.md`, restores original POM/spec files and blocks PR/MR on failure, stages only the POM and spec files (skipping `git commit` if unchanged), and opens PRs/MRs via `gh` / `glab` (with REST API fallback) plus a clickable `[MR/PR]` terminal link. |
 | **BE QA Agent** |	`agents/be_qa_agent.py` |	Consumes be_dev_agent.get_endpoint_inventory (with git fallback), runs an optional 2nd-pass QA Architect review, ensures conftest.py hierarchy, scaffolds/updates OOP API libraries (api/lib/*.py), normalizes/deduplicates Pytest suites with AST/syntax auto-repair, and rolls back on py_compile failure.
 | **QA Architect Agent** | `agents/qa_architect.py` | **Suite Knowledge Holder:** AST-indexes `tests/<project>/api/`, `e2e/`, and `lib/`, enforces `agents/CONVENTIONS.md`, and emits `suite_placement_plan.json` (`update_existing_test`, `append_to_existing_file`, or `create_new_file`). |
 | **QA Agent & Subagents** | `agents/qa_agent.py`<br/>`agents/subagents/*` | Selects `TARGETED_PR_SMOKE` vs. `FULL_REGRESSION`, dispatches ACs to BE/FE/Manual subagents, updates `artifacts/<project>/TEST_PLAN.md` (from `test_plan_template.md`), and opens an **AI-Generated QA PR** (`ai-qa/<project>/app-pr-<N>`). |
@@ -159,9 +163,18 @@ python agents/fe_dev_agent.py --fe-repo ../jobtracker-frontend --dry-run
 python agents/fe_qa_agent.py --fe-repo ../jobtracker-frontend --dry-run
 python agents/be_qa_agent.py --be-repo ../jobtracker-backend --dry-run
 
-# FE QA audit + preview/apply Playwright tests into jobs.spec.ts
-python agents/fe_qa_agent.py --fe-repo ../jobtracker-frontend --out artifacts/jobtracker/fe_qa_audit.md --apply-dry-run
-python agents/fe_qa_agent.py --fe-repo ../jobtracker-frontend --out artifacts/jobtracker/fe_qa_audit.md --apply
+# FE QA self-healing loop with live logs, rollback guardrails, and automatic PR creation
+$env:PYTHONUNBUFFERED = "1"
+python -u agents/fe_qa_agent.py `
+  --fe-repo ..\jobtracker_fe `
+  --pom-file tests\jobtracker\pom\JobsPage.ts `
+  --spec-file tests\jobtracker\e2e\jobs.spec.ts `
+  --out artifacts\jobtracker\pom_diagnosis.md `
+  --apply `
+  --max-attempts 3 `
+  --workers 1 `
+  --open-mr `
+  --mr-tool gh
 
 # BE QA audit + QA Architect review + library/conftest/test apply
 python agents/be_qa_agent.py --be-repo ../jobtracker-backend --be-branch master --out artifacts/jobtracker/be_qa_audit.md --apply-dry-run
@@ -200,6 +213,14 @@ pytest tests/holiday_inventory/api -v
 npx playwright test tests/holiday_inventory/e2e --project=chromium
 ```
 
+## Artifact & Git Hygiene
+
+Generated outputs (`artifacts/`, `agents/out/`, `test-results/`, `playwright-report/`) are ignored in `.gitignore` and excluded from `fe_qa_agent.py` commits. If any were previously tracked on a branch:
+
+```powershell
+git rm -r --cached artifacts agents/out --ignore-unmatch
+```
+
 ## Directory Structure
 
 ```text
@@ -215,7 +236,7 @@ qa-automation/
 │   ├── master_dev_agent.py                 # App PR tracker & Ready-for-Testing formatter
 │   ├── be_dev_agent.py                     # Repo snapshots, route inventory, audit & Pytest test applier
 │   ├── fe_dev_agent.py                     # UI inventory, audit & Playwright spec applier
-│   ├── fe_qa_agent.py                      # FE inventory-diffed QA auditor & Playwright test applier
+│   ├── fe_qa_agent.py                      # FE inventory-diffed QA auditor, 3-attempt healer & PR/MR opener
 │   ├── be_qa_agent.py                      # BE inventory-diffed QA auditor, Architect reviewer & AST applier
 │   ├── qa_architect.py                     # Suite AST indexer, conventions holder & placement router
 │   ├── qa_agent.py                         # Placement executor, TEST_PLAN.md updater & AI-Generated QA PR creator
