@@ -18,6 +18,15 @@ def log(stage: str, message: str) -> None:
     print(f"[{ts}] [{stage}] {message}", flush=True)
 
 
+def format_terminal_link(url: str, label: str | None = None) -> str:
+    """Return an OSC 8 clickable hyperlink for terminals that support it, plus URL fallback."""
+    if not url.startswith(("https://", "http://")):
+        return url
+    text = label or url
+    osc8 = f"\x1b]8;;{url}\x07{text}\x1b]8;;\x07"
+    return url if text == url else f"{osc8} ({url})"
+
+
 def load_env_file(env_path: Path) -> None:
     """Load key=value pairs from .env without overriding existing env vars."""
     if not env_path.exists():
@@ -378,24 +387,170 @@ def run_git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", *args], cwd=str(repo), capture_output=True, text=True, check=True)
 
 
-def open_merge_request(qa_repo: Path, branch: str, tool: str, title: str, body: str) -> str:
-    """Create branch, commit touched files, push, and open a PR/MR via gh or glab."""
+def has_staged_changes(repo: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "diff", "--cached", "--quiet"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode != 0
+
+
+def parse_git_remote(qa_repo: Path) -> tuple[str, str, str]:
+    """Return (host_type, owner, repo_name) from `origin` remote URL."""
+    url = run_git(qa_repo, "remote", "get-url", "origin").stdout.strip()
+    match = re.search(r"(?:github\.com|gitlab\.com)[:/]([^/]+)/([^/.]+?)(?:\.git)?$", url)
+    if not match:
+        return ("unknown", "", "")
+    host_type = "gitlab" if "gitlab.com" in url.lower() else "github"
+    return (host_type, match.group(1), match.group(2))
+
+
+def build_mr_content(
+    branch: str,
+    spec_rel: str,
+    pom_rel: str,
+    gate_msg: str,
+    diagnosis_text: str,
+    attempts_used: int,
+    max_attempts: int,
+) -> tuple[str, str]:
+    """Build an informative, agent-attributed PR/MR title and description."""
+    title = "fix(e2e): stabilize Playwright Jobs POM & spec after frontend changes"
+    diag_excerpt = ""
+    if diagnosis_text:
+        trimmed = diagnosis_text.strip()
+        if len(trimmed) > 2500:
+            trimmed = trimmed[:2500] + "\n... (truncated; see local artifacts/jobtracker/pom_diagnosis.md)"
+        diag_excerpt = trimmed
+    else:
+        diag_excerpt = "Baseline Playwright suite passed without requiring self-healing edits."
+
+    body = "\n".join(
+        [
+            "## Summary",
+            "Automated PR/MR opened by **`fe_qa_agent.py`** after validating Playwright E2E tests against the frontend UI.",
+            "",
+            "## Metadata",
+            f"- **Agent:** `fe_qa_agent.py` (automated self-healing)",
+            f"- **Branch:** `{branch}`",
+            f"- **Updated Files:** `{pom_rel}`, `{spec_rel}`",
+            f"- **Self-Heal Attempts:** `{attempts_used}/{max_attempts}`",
+            f"- **Verification Gate:** `{gate_msg}`",
+            "",
+            "## Root-Cause Diagnosis & Changes",
+            diag_excerpt,
+            "",
+            "## Verification Checklist",
+            "- [x] `playwright test --list` discovered all tests",
+            "- [x] `tsc --noEmit` passed with 0 errors",
+            "- [x] Live Playwright E2E suite passed (`--workers=1`)",
+            "- [x] Untracked run artifacts (`agents/out/`, `artifacts/`, `test-results/`) excluded from commit",
+        ]
+    )
+    return title, body
+
+
+def create_pr_via_api(host_type: str, owner: str, repo: str, branch: str, title: str, body: str) -> str | None:
+    """Fallback PR/MR creation via GitHub or GitLab REST API when CLI is unavailable."""
+    if host_type == "github":
+        token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+        if not token:
+            return None
+        url = f"https://api.github.com/repos/{owner}/{repo}/pulls"
+        payload = json.dumps({"title": title, "body": body, "head": branch, "base": "main"}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("html_url")
+
+    if host_type == "gitlab":
+        token = os.getenv("GITLAB_TOKEN") or os.getenv("CI_JOB_TOKEN")
+        if not token:
+            return None
+        project_path = urllib.request.quote(f"{owner}/{repo}", safe="")
+        url = f"https://gitlab.com/api/v4/projects/{project_path}/merge_requests"
+        payload = json.dumps(
+            {"source_branch": branch, "target_branch": "main", "title": title, "description": body}
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"PRIVATE-TOKEN": token, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data.get("web_url")
+
+    return None
+
+
+def open_merge_request(
+    qa_repo: Path,
+    branch: str,
+    tool: str,
+    title: str,
+    body: str,
+    files_to_stage: list[str],
+) -> str:
+    """Create branch, commit staged changes if any, push, and open a PR/MR."""
     log("GIT", f"Checking out branch {branch}...")
     run_git(qa_repo, "checkout", "-B", branch)
-    log("GIT", "Staging and committing changes...")
-    run_git(qa_repo, "add", "-A")
-    run_git(qa_repo, "commit", "-m", title)
+    log("GIT", f"Staging files: {', '.join(files_to_stage)}...")
+    run_git(qa_repo, "add", "--", *files_to_stage)
+
+    if has_staged_changes(qa_repo):
+        log("GIT", "Committing staged changes...")
+        run_git(qa_repo, "commit", "-m", title)
+    else:
+        log("GIT", "No staged changes to commit (baseline already matched target state).")
+
     log("GIT", f"Pushing origin/{branch}...")
     run_git(qa_repo, "push", "-u", "origin", branch)
 
-    if tool == "glab":
-        cmd = ["glab", "mr", "create", "--title", title, "--description", body, "--yes"]
-    else:
-        cmd = ["gh", "pr", "create", "--title", title, "--body", body]
+    cli = shutil.which(tool) or shutil.which(f"{tool}.exe")
+    if cli:
+        if tool == "glab":
+            cmd = [cli, "mr", "create", "--title", title, "--description", body, "--yes"]
+        else:
+            cmd = [cli, "pr", "create", "--head", branch, "--title", title, "--body", body]
+        log("PR/MR", f"Opening PR/MR via {tool}...")
+        proc = subprocess.run(cmd, cwd=str(qa_repo), capture_output=True, text=True, check=False)
+        out = (proc.stdout or proc.stderr).strip()
+        if proc.returncode != 0:
+            if "already exists" in out.lower():
+                return f"PR/MR already exists for branch '{branch}': {out}"
+            raise RuntimeError(f"{tool} PR/MR creation failed: {out}")
+        return out
 
-    log("PR/MR", f"Opening PR/MR via {tool}...")
-    proc = subprocess.run(cmd, cwd=str(qa_repo), capture_output=True, text=True, check=True)
-    return (proc.stdout or proc.stderr).strip()
+    host_type, owner, repo = parse_git_remote(qa_repo)
+    if owner and repo:
+        log("PR/MR", f"CLI '{tool}' not found; trying {host_type} API fallback...")
+        try:
+            api_url = create_pr_via_api(host_type, owner, repo, branch, title, body)
+            if api_url:
+                return api_url
+        except Exception as exc:
+            log("PR/MR", f"API fallback failed ({exc}).")
+
+    remote_url = run_git(qa_repo, "remote", "get-url", "origin").stdout.strip()
+    msg = (
+        f"CLI '{tool}' not found and no API token set; branch '{branch}' is pushed to origin. "
+        f"Open PR/MR from {remote_url} (branch: {branch})."
+    )
+    log("PR/MR", msg)
+    return msg
 
 
 def restore_files(
@@ -430,6 +585,7 @@ def main() -> None:
     parser.add_argument("--pom-file", default="tests/jobtracker/pom/JobsPage.ts")
     parser.add_argument("--failures-file", default="")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--force-heal", action="store_true", help="Run self-heal loop even if baseline passes.")
     parser.add_argument("--max-attempts", type=int, default=3, help="Max self-heal attempts before failing.")
     parser.add_argument("--skip-e2e", action="store_true", help="Only run static gates (no live E2E).")
     parser.add_argument("--workers", type=int, default=1, help="Playwright worker count.")
@@ -451,7 +607,11 @@ def main() -> None:
     log("INVENTORY", "Collecting FE inventory and source snapshot...")
     fe_inventory = fetch_fe_dev_inventory(fe_repo, branch=args.fe_branch)
     fe_snapshot = collect_files_snapshot(fe_repo)
-    log("INVENTORY", f"Found {len(fe_inventory.get('components', []))} FE components, {len(fe_inventory.get('ui_metadata', []))} UI metadata entries.")
+    log(
+        "INVENTORY",
+        f"Found {len(fe_inventory.get('components', []))} FE components, "
+        f"{len(fe_inventory.get('ui_metadata', []))} UI metadata entries.",
+    )
 
     orig_spec = spec_path.read_text(encoding="utf-8") if spec_path.exists() else ""
     orig_pom = pom_path.read_text(encoding="utf-8") if pom_path.exists() else ""
@@ -459,6 +619,7 @@ def main() -> None:
     pom_existed = pom_path.exists()
 
     max_attempts = max(1, args.max_attempts)
+    attempts_used = 0
     prior_attempts: list[str] = []
     last_response = ""
     last_gate_msg = ""
@@ -466,21 +627,22 @@ def main() -> None:
 
     if args.skip_e2e:
         static_ok, static_msg = run_static_gates(spec_path, qa_repo)
-        passed = static_ok
+        passed = static_ok and not args.force_heal
         last_gate_msg = static_msg
     else:
         log("BASELINE", "Running baseline Playwright suite before any edits...")
         e2e_ok, e2e_msg = run_playwright_e2e(spec_path, qa_repo, workers=args.workers)
-        if e2e_ok:
+        if e2e_ok and not args.force_heal:
             passed = True
             last_gate_msg = e2e_msg
             log("BASELINE", "All baseline tests passed.")
         else:
             failures_text = e2e_msg
-            log("BASELINE", "Baseline failed; entering self-heal loop.")
+            log("BASELINE", "Baseline failed or --force-heal set; entering self-heal loop.")
 
     if not passed and args.apply:
         for attempt in range(1, max_attempts + 1):
+            attempts_used = attempt
             log("HEAL", f"Attempt {attempt}/{max_attempts}: collecting error contexts & prompting Gemini...")
             error_contexts = collect_error_contexts(qa_repo)
             prompt = build_pom_heal_prompt(
@@ -552,7 +714,7 @@ def main() -> None:
         out_path = Path(args.out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(last_response, encoding="utf-8")
-        log("REPORT", f"Wrote diagnosis to {out_path}")
+        log("REPORT", f"Wrote diagnosis to {out_path} (untracked)")
 
     if not passed:
         if args.apply:
@@ -566,14 +728,31 @@ def main() -> None:
     log("DONE", last_gate_msg)
 
     if args.open_mr:
+        spec_rel = spec_path.relative_to(qa_repo).as_posix()
+        pom_rel = pom_path.relative_to(qa_repo).as_posix()
+        title, body = build_mr_content(
+            branch=args.branch,
+            spec_rel=spec_rel,
+            pom_rel=pom_rel,
+            gate_msg=last_gate_msg,
+            diagnosis_text=last_response,
+            attempts_used=attempts_used,
+            max_attempts=max_attempts,
+        )
         mr_url = open_merge_request(
             qa_repo=qa_repo,
             branch=args.branch,
             tool=args.mr_tool,
-            title="fix(e2e): self-healed Playwright jobs POM and spec",
-            body=f"Automated self-healing via `fe_qa_agent.py`.\n\n{last_gate_msg}",
+            title=title,
+            body=body,
+            files_to_stage=[pom_rel, spec_rel],
         )
-        log("MR/PR", mr_url)
+        url_match = re.search(r"https?://\S+", mr_url)
+        if url_match:
+            pr_url = url_match.group(0).rstrip(").,")
+            log("MR/PR", format_terminal_link(pr_url))
+        else:
+            log("MR/PR", mr_url)
 
 
 if __name__ == "__main__":

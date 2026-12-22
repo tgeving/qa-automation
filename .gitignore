@@ -6,14 +6,8 @@ node_modules/
 test-results/
 playwright-report/
 playwright/.cache/
-.DS_Store
-node_modules/
-test-results/
-playwright-report/
-
 artifacts/
-test-results/
-playwright-report/
-
+.DS_Store
 *.code-workspace
 package-lock.json
+agents/out/
