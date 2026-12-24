@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +29,14 @@ TEST_PLAN_TEMPLATE = ROOT / "agents" / "templates" / "test_plan_template.md"
 def _git(*args: str) -> str:
     res = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True)
     return res.stdout.strip()
+
+
+def _normalize_repo_slug(raw_repo: str | None, fallback: str = "tgeving/qa-automation") -> str:
+    value = str(raw_repo or fallback).strip()
+    value = re.sub(r"^\[[^\]]*\]\([^)]*\)", "", value).strip()
+    value = value.strip("[]()<> ")
+    value = re.sub(r"^https?://(?:api\.)?github\.com/(?:repos/)?", "", value).strip("/")
+    return value or fallback
 
 
 def _has_real_acceptance_criteria(all_acs: list[dict[str, Any]]) -> bool:
@@ -141,7 +150,7 @@ def open_ai_generated_qa_pr(
     _git("push", "-u", "origin", branch_name, "--force")
 
     token = os.getenv("GITHUB_TOKEN")
-    qa_repo = os.getenv("QA_AUTOMATION_REPO", "tgeving/qa-automation")
+    qa_repo = _normalize_repo_slug(os.getenv("QA_AUTOMATION_REPO"), "tgeving/qa-automation")
     if not token:
         return {"ai_qa_branch": branch_name, "ai_qa_pr_url": None, "status": "BRANCH_PUSHED_NO_TOKEN"}
 
@@ -159,7 +168,7 @@ def open_ai_generated_qa_pr(
     )
 
     resp = requests.post(
-        f"[https://api.github.com/repos/](https://api.github.com/repos/){qa_repo}/pulls",
+        f"https://api.github.com/repos/{qa_repo}/pulls",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         json={"title": pr_title, "head": branch_name, "base": "main", "body": body},
         timeout=15,
@@ -169,7 +178,7 @@ def open_ai_generated_qa_pr(
     pr_num = pr_data["number"]
 
     requests.post(
-        f"[https://api.github.com/repos/](https://api.github.com/repos/){qa_repo}/issues/{pr_num}/labels",
+        f"https://api.github.com/repos/{qa_repo}/issues/{pr_num}/labels",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         json={"labels": ["ai-generated-qa", "needs-human-review"]},
         timeout=15,
@@ -188,7 +197,10 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
     handoff_path = artifacts_dir / "dev_handoff.json"
     handoff = json.loads(handoff_path.read_text(encoding="utf-8")) if handoff_path.exists() else {}
 
-    app_repo = handoff.get("app_repo") or handoff.get("source_repo") or f"tgeving/{project}"
+    app_repo = _normalize_repo_slug(
+        handoff.get("app_repo") or handoff.get("source_repo") or f"tgeving/{project}",
+        f"tgeving/{project}",
+    )
     app_pr_number = int(handoff.get("app_pr_number") or handoff.get("pr_number") or 0)
 
     all_acs = handoff.get("acceptance_criteria", [])
