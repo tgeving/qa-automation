@@ -16,7 +16,7 @@ REPO_TO_PROJECT = {
 
 PROJECT_ENV_VARS = {
     "jobtracker": ("JOBTRACKER_API_URL", "http://localhost:8000"),
-    "holiday_inventory": ("HOLIDAY_INVENTORY_API_URL", "http://localhost:8000"),
+    "holiday_inventory": ("HOLIDAY_INVENTORY_API_URL", "http://localhost:8001"),
 }
 
 
@@ -32,6 +32,22 @@ class ProjectScope:
     default_url: str
     artifacts_dir: str
     context_file: Path
+
+
+def resolve_project(
+    project: Optional[str] = None,
+    repo: Optional[str] = None,
+) -> str:
+    if project:
+        return project.strip().lower().replace("-", "_")
+    if repo:
+        normalized_repo = repo.strip().lower()
+        for k, v in REPO_TO_PROJECT.items():
+            if k.lower() == normalized_repo:
+                return v
+        # fallback to repo name if not in REPO_TO_PROJECT
+        return normalized_repo.split("/")[-1].replace("-", "_")
+    return "jobtracker"
 
 
 def resolve_project_scope(
