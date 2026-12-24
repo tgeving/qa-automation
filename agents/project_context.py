@@ -88,3 +88,14 @@ def resolve_project_scope(
         artifacts_dir=f"artifacts/{key}",
         context_file=PROJECTS_DIR / f"{key}.md",
     )
+
+
+def load_project_context(
+    project: Optional[str] = None,
+    repo: Optional[str] = None,
+    local_repo: Optional[str] = None,
+) -> str:
+    scope = resolve_project_scope(project=project, repo=repo, local_repo=local_repo)
+    if scope.context_file.exists():
+        return scope.context_file.read_text(encoding="utf-8")
+    return ""
