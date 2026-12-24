@@ -43,6 +43,7 @@ jobs:
 
       - name: Run QA Master Orchestrator & Open Human Review PR
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.QA_AUTOMATION_PAT }}
           SOURCE_REPO: ${{ github.event.client_payload.source_repo || inputs.source_repo }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number || inputs.pr_number }}
