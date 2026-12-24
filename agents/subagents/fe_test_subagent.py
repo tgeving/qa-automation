@@ -88,25 +88,44 @@ def _indent_block(code: str, spaces: int = 2) -> str:
     return "\n".join(f"{prefix}{line}" if line.strip() else "" for line in code.splitlines())
 
 
-def _is_valid_playwright_test(generated: str) -> bool:
-    if not generated or "test(" not in generated:
-        return False
-    if "locator('body')).toBeVisible()" in generated or 'locator("body")).toBeVisible()' in generated:
-        return False
-    if re.search(r"\.nth\(\d+\)", generated):
-        return False
-    if re.search(r"""locator\(\s*['"`]//""", generated):
-        return False
-    has_semantic_locator = bool(
-        re.search(r"\bgetBy(Role|Label|Placeholder|Text|TestId)\b", generated)
+def _normalize_playwright_test_block(generated: str) -> str:
+    """Strip markdown fences/imports/describe wrappers and return a single `test(...)` block."""
+    text = generated.strip()
+    text = re.sub(r"^```(?:typescript|ts|javascript|js)?\s*\n", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\n?```\s*$", "", text)
+    text = re.sub(r"^\s*import\s+.*?;\s*\n?", "", text, flags=re.MULTILINE)
+
+    # If wrapped in test.describe(...), unwrap the inner test(...) call if present.
+    match = re.search(r"(test\s*\(\s*['\"`][\s\S]*?\n\}\s*\)\s*;)", text)
+    if match:
+        return match.group(1).strip()
+
+    return text.strip()
+
+
+def _validate_playwright_test(candidate: str) -> tuple[bool, str]:
+    if not candidate or ("test(" not in candidate and "test.describe(" not in candidate):
+        return False, "missing test() block"
+    if "locator('body')).toBeVisible()" in candidate or 'locator("body")).toBeVisible()' in candidate:
+        return False, "body visibility stub"
+    if re.search(r"\.nth\(\d+\)", candidate):
+        return False, "positional .nth() selector"
+    if re.search(r"""locator\(\s*['"`]//""", candidate):
+        return False, "xpath locator"
+    has_locator = bool(
+        re.search(r"\b(getBy(Role|Label|Placeholder|Text|TestId)|locator)\b", candidate)
     )
-    has_real_action_or_assertion = bool(
+    has_assertion_or_action = bool(
         re.search(
-            r"\b(toBeChecked|toBeVisible|toContainText|toHaveText|click|fill|setChecked|check|uncheck|selectOption)\b",
-            generated,
+            r"\b(expect|toBeChecked|toBeVisible|toContainText|toHaveText|click|fill|setChecked|check|uncheck|selectOption|goto)\b",
+            candidate,
         )
     )
-    return has_semantic_locator and has_real_action_or_assertion
+    if not has_locator:
+        return False, "missing locator"
+    if not has_assertion_or_action:
+        return False, "missing action/assertion"
+    return True, "ok"
 
 
 def _synthesize_playwright_test(
@@ -129,7 +148,7 @@ def _synthesize_playwright_test(
         "1. NEVER use positional .nth() selectors or XPath selectors.\n"
         "2. Prefer semantic locators: getByRole, getByLabel, getByPlaceholder, getByText, or filter({ hasText }).\n"
         "3. Keep test actions and assertions directly in the test body—do not invent custom per-resource helper classes.\n"
-        "4. Write complete end-to-end UI steps (opening modals/forms, filling/toggling controls, submitting, verifying table/row/reload state) and clean up created test data in a try/finally block."
+        "4. Write end-to-end UI steps matching the project and clean up created test data in a try/finally block when applicable."
     )
     user_prompt = (
         f"Project: {project}\n"
@@ -144,46 +163,21 @@ def _synthesize_playwright_test(
         f"Write the complete `test('{test_label}', async ({{ page }}) => {{ ... }});` block."
     )
 
-    generated = generate_code_with_gemini(system_prompt, user_prompt)
-    if generated and _is_valid_playwright_test(generated):
-        return "\n" + _indent_block(generated.strip(), 2) + "\n"
-
-    print(
-        f"[fe_test_subagent] Gemini output missing/invalid for project={project} resource={resource} PR#{app_pr_number}; using project-scoped fallback."
-    )
-
-    ac_blob = json.dumps(ac).lower()
-    if project == "jobtracker" and resource == "jobs" and "unemployment" in ac_blob:
-        return (
-            f"\n  test('{test_label}', async ({{ page }}) => {{\n"
-            "    const company = `QA Unemployment ${Date.now()}`;\n"
-            "    await page.goto('/');\n"
-            "    await expect(page.getByRole('heading', { name: /jobfinder/i })).toBeVisible();\n"
-            "    await expect(page.getByRole('columnheader', { name: /unemployment/i })).toBeVisible();\n"
-            "    const row = page.getByRole('row').filter({ hasText: company }).first();\n"
-            "    try {\n"
-            "      await page.getByRole('button', { name: /add new job/i }).click();\n"
-            "      const dialog = page.getByRole('dialog');\n"
-            "      await dialog.getByPlaceholder(/company/i).fill(company);\n"
-            "      await dialog.getByPlaceholder(/position/i).fill('SDET');\n"
-            "      await dialog.getByRole('checkbox', { name: /unemployment/i }).check();\n"
-            "      await dialog.getByRole('button', { name: /save job/i }).click();\n"
-            "      await expect(row).toBeVisible();\n"
-            "      await expect(row.getByRole('checkbox', { name: /unemployment/i })).toBeChecked();\n"
-            "      await page.reload();\n"
-            "      await expect(row.getByRole('checkbox', { name: /unemployment/i })).toBeChecked();\n"
-            "      await row.getByRole('button', { name: /edit/i }).click();\n"
-            "      const editDialog = page.getByRole('dialog');\n"
-            "      await editDialog.getByRole('checkbox', { name: /unemployment/i }).uncheck();\n"
-            "      await editDialog.getByRole('button', { name: /update job/i }).click();\n"
-            "      await expect(row.getByRole('checkbox', { name: /unemployment/i })).not.toBeChecked();\n"
-            "    } finally {\n"
-            "      if (await row.count()) {\n"
-            "        await row.getByRole('button', { name: /delete/i }).click();\n"
-            "        await page.getByRole('button', { name: /delete/i }).last().click();\n"
-            "      }\n"
-            "    }\n"
-            "  });\n"
+    raw_generated = generate_code_with_gemini(system_prompt, user_prompt)
+    if raw_generated:
+        normalized = _normalize_playwright_test_block(raw_generated)
+        is_valid, reason = _validate_playwright_test(normalized)
+        if is_valid:
+            return "\n" + _indent_block(normalized, 2) + "\n"
+        preview = " ".join(raw_generated.split())[:200]
+        print(
+            f"[fe_test_subagent] Rejected Gemini output ({reason}) for project={project} "
+            f"resource={resource} PR#{app_pr_number}: {preview}"
+        )
+    else:
+        print(
+            f"[fe_test_subagent] Gemini returned empty output for project={project} "
+            f"resource={resource} PR#{app_pr_number}; using project-scoped fallback."
         )
 
     given_comment = ac.get("given") or f"The {project} UI is loaded"

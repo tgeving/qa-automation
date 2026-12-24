@@ -159,7 +159,7 @@ def open_ai_generated_qa_pr(
     )
 
     resp = requests.post(
-        f"https://api.github.com/repos/{qa_repo}/pulls",
+        f"[https://api.github.com/repos/](https://api.github.com/repos/){qa_repo}/pulls",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         json={"title": pr_title, "head": branch_name, "base": "main", "body": body},
         timeout=15,
@@ -169,7 +169,7 @@ def open_ai_generated_qa_pr(
     pr_num = pr_data["number"]
 
     requests.post(
-        f"https://api.github.com/repos/{qa_repo}/issues/{pr_num}/labels",
+        f"[https://api.github.com/repos/](https://api.github.com/repos/){qa_repo}/issues/{pr_num}/labels",
         headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
         json={"labels": ["ai-generated-qa", "needs-human-review"]},
         timeout=15,
