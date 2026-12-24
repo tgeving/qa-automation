@@ -143,6 +143,39 @@ def get_recent_git_changes(repo_path: Path, branch: str = "master", limit: int =
     return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
 
+def get_diff(
+    repo_slug: str,
+    local_path: str | None = None,
+    pr_number: str | None = None,
+    subdir: str | None = None,
+) -> str:
+    """Return a backend diff from a local git repo or GitHub PR diff URL."""
+    if local_path:
+        changes = get_recent_git_changes(Path(local_path), branch="HEAD", limit=15)
+        if changes:
+            return "\n".join(changes)
+    if pr_number:
+        url = f"https://github.com/{repo_slug}/pull/{pr_number}.diff"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github.v3.diff",
+                "User-Agent": "jobtracker-master-dev-agent",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.read().decode("utf-8", errors="ignore")[:20000]
+        except Exception:
+            return ""
+    return ""
+
+
+def get_openapi_spec() -> str:
+    """Return an optional OpenAPI spec snapshot for backend prompt handoffs."""
+    return ""
+
+
 def get_endpoint_inventory(
     be_repo: Path,
     branch: str = "master",

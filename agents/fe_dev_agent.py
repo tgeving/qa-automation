@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import urllib.request
 
 
 def _run_git(repo: Path, args: list[str]) -> str:
@@ -78,6 +79,45 @@ def collect_recent_changes(fe_repo: Path, branch: str = "master", limit: int = 1
     if not log_out:
         return []
     return [line.strip() for line in log_out.splitlines() if line.strip()]
+
+
+def get_diff(
+    repo_slug: str,
+    local_path: str | None = None,
+    pr_number: str | None = None,
+    subdir: str | None = None,
+) -> str:
+    """Return a frontend diff from a local git repo or GitHub PR diff URL."""
+    if local_path:
+        changes = collect_recent_changes(Path(local_path), branch="HEAD", limit=15)
+        if changes:
+            return "\n".join(changes)
+    if pr_number:
+        url = f"https://github.com/{repo_slug}/pull/{pr_number}.diff"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/vnd.github.v3.diff",
+                "User-Agent": "jobtracker-master-dev-agent",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.read().decode("utf-8", errors="ignore")[:20000]
+        except Exception:
+            return ""
+    return ""
+
+
+def build_fe_dev_prompt(pr_id: int | str, fe_diff: str) -> str:
+    """Build a structured acceptance-criteria prompt for frontend PR diffs."""
+    diff_excerpt = fe_diff.strip() or "(No frontend diff retrieved)"
+    return (
+        f"Analyze frontend PR #{pr_id} and return JSON with an `acceptance_criteria` list "
+        "of objects containing `id`, `layer` ('e2e'), `title`, `given`, `when`, `then`, and "
+        "`risk_level`.\n\n"
+        f"Diff:\n```diff\n{diff_excerpt}\n```"
+    )
 
 
 def collect_ui_metadata(fe_repo: Path, components: list[str]) -> list[dict]:
