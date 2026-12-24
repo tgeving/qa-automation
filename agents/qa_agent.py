@@ -30,6 +30,21 @@ def _git(*args: str) -> str:
     return res.stdout.strip()
 
 
+def _has_real_acceptance_criteria(all_acs: list[dict[str, Any]]) -> bool:
+    if not all_acs:
+        return False
+    for ac in all_acs:
+        title = str(ac.get("title") or "").strip().lower()
+        given = str(ac.get("given") or "").strip().lower()
+        if "job records are displayed" in given or "jobs table" in given:
+            continue
+        if title and not title.startswith("verify frontend changes in pr #"):
+            return True
+        if given and "primary" not in given:
+            return True
+    return False
+
+
 def determine_execution_mode(handoff: dict[str, Any], decisions: list[dict[str, Any]]) -> dict[str, Any]:
     """
     Determines whether a code push warrants targeted PR tests or a full regression run:
@@ -177,11 +192,19 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
     app_pr_number = int(handoff.get("app_pr_number") or handoff.get("pr_number") or 0)
 
     all_acs = handoff.get("acceptance_criteria", [])
+    has_real_acs = _has_real_acceptance_criteria(all_acs)
     manual_acs = [ac for ac in all_acs if ac.get("automatable") is False or ac.get("layer") == "manual"]
     acs_by_id = {
         (ac.get("id") or f"AC-{i}"): ac
         for i, ac in enumerate(all_acs, start=1)
     }
+
+    agent_prompts = handoff.get("agent_prompts") or {}
+    fe_diff_context = str(
+        handoff.get("fe_diff")
+        or agent_prompts.get("fe_dev_agent")
+        or ""
+    )
 
     placement_plan = run_qa_architect(project, handoff_path)
     decisions = placement_plan.get("decisions", [])
@@ -193,7 +216,15 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
         if decision["layer"] == "backend":
             touched_files.extend(apply_be_placement(project, app_pr_number, ac, decision))
         else:
-            touched_files.extend(apply_fe_placement(project, app_pr_number, ac, decision))
+            touched_files.extend(
+                apply_fe_placement(
+                    project,
+                    app_pr_number,
+                    ac,
+                    decision,
+                    diff_context=fe_diff_context,
+                )
+            )
 
     test_plan_path = update_master_test_plan(
         project=project,
@@ -205,7 +236,7 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
     )
 
     ai_qa_pr_info: dict[str, Any] = {}
-    if open_pr and touched_files:
+    if open_pr and touched_files and has_real_acs:
         ai_qa_pr_info = open_ai_generated_qa_pr(
             project=project,
             app_repo=app_repo,
@@ -213,6 +244,12 @@ def run_qa_agent(project: str, open_pr: bool = False) -> dict[str, Any]:
             touched_files=touched_files,
             placement_plan=placement_plan,
         )
+    elif open_pr and touched_files and not has_real_acs:
+        ai_qa_pr_info = {
+            "ai_qa_branch": None,
+            "ai_qa_pr_url": None,
+            "status": "SKIPPED_FALLBACK_AC",
+        }
 
     result = {
         "project": project,

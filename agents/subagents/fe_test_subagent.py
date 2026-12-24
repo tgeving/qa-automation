@@ -148,6 +148,10 @@ def _synthesize_playwright_test(
     if generated and _is_valid_playwright_test(generated):
         return "\n" + _indent_block(generated.strip(), 2) + "\n"
 
+    print(
+        f"[fe_test_subagent] Gemini output missing/invalid for project={project} resource={resource} PR#{app_pr_number}; using project-scoped fallback."
+    )
+
     ac_blob = json.dumps(ac).lower()
     if project == "jobtracker" and resource == "jobs" and "unemployment" in ac_blob:
         return (
@@ -184,7 +188,7 @@ def _synthesize_playwright_test(
 
     given_comment = ac.get("given") or f"The {project} UI is loaded"
     when_comment = ac.get("when") or f"The user interacts with {resource.replace('-', ' ')} controls"
-    then_comment = ac.get("then") or "The updated field or table state is reflected in the UI"
+    then_comment = ac.get("then") or f"The updated {project} UI state is rendered"
     return (
         f"\n  test('{test_label}', async ({{ page }}) => {{\n"
         f"    // Given: {given_comment}\n"
@@ -192,7 +196,7 @@ def _synthesize_playwright_test(
         f"    // Then: {then_comment}\n"
         "    await page.goto('/');\n"
         "    await expect(page.getByRole('main')).toBeVisible();\n"
-        "    await expect(page.getByRole('table').first()).toBeVisible();\n"
+        "    await expect(page.getByRole('heading').first()).toBeVisible();\n"
         "  });\n"
     )
 
