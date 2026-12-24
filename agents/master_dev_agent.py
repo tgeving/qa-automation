@@ -6,7 +6,7 @@ import re
 import subprocess
 import urllib.request
 
-from be_dev_agent import build_be_dev_prompt, get_diff as get_be_diff, get_openapi_spec
+from be_dev_agent import build_dev_qa_prompt as build_be_dev_prompt, get_diff as get_be_diff, get_openapi_spec
 from fe_dev_agent import build_fe_dev_prompt, get_diff as get_fe_diff
 from llm_client import generate_code_with_gemini
 
